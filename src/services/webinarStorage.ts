@@ -6,6 +6,8 @@ import {
   parseWebinarContent,
   composeStructuredDescription,
 } from '../utils/webinarContent';
+import { parseWebinarPrice } from '../utils/webinarPricing';
+import { parseWebinarPrice } from '../utils/webinarPricing';
 
 /**
  * CBM ACADEMY WEBINAR STORAGE
@@ -113,7 +115,8 @@ function formatSqlTimeForDisplay(rawTime?: string | null): string {
 }
 
 function mapRemoteWebinar(sw: any): Webinar {
-  const isFree = Number(sw.price) === 0;
+  const numericPrice = parseWebinarPrice(sw.price);
+  const isFree = numericPrice <= 0;
 
   const hasExplicitNullDate =
     ('date' in sw && sw.date === null && !sw.display_date) ||
@@ -200,7 +203,7 @@ function mapRemoteWebinar(sw: any): Webinar {
       sw.thumbnail_url ||
       'https://images.unsplash.com/photo-1522071820081-009f0129c71c?auto=format&fit=crop&w=800&q=80',
     type: (isFree ? 'free' : 'paid') as WebinarType,
-    price: isFree ? 'FREE' : Number(sw.price),
+    price: isFree ? 'FREE' : numericPrice,
     date: dateStr,
     time: timeStr || '6:00 PM IST',
     duration: sw.duration_minutes ? `${sw.duration_minutes} mins` : '60 mins',
@@ -351,12 +354,8 @@ export async function saveWebinar(
       : now
     : existing?.publishedAt || null;
 
-  const numericPrice =
-    typeof webinar.price === 'number'
-      ? webinar.price
-      : webinar.type === 'free'
-      ? 0
-      : Number(String(webinar.price || '').replace(/[^0-9]/g, '')) || 499;
+  const parsedPrice = parseWebinarPrice(webinar.price);
+  const numericPrice = webinar.type === 'free' ? 0 : parsedPrice;
 
   const durationMins = Number(String(webinar.duration || '').replace(/[^0-9]/g, '')) || 60;
   const cleanDate = typeof webinar.date === 'string' ? webinar.date.trim() : '';
@@ -405,6 +404,7 @@ export async function saveWebinar(
 
   const extendedPayload: Record<string, any> = {
     ...basePayload,
+    type: numericPrice > 0 ? 'paid' : 'free',
     display_date: cleanDate || null,
     display_time: webinar.time || null,
     host: webinar.host || 'CBM Academy Faculty',

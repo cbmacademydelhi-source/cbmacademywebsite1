@@ -85,6 +85,7 @@ export interface VerifiedCertificate {
 
 export interface BlogPost {
   id: string;
+  slug?: string;
   title: string;
   category: string;
   date: string;
@@ -97,6 +98,11 @@ export interface BlogPost {
   };
   imageUrl: string;
   tags: string[];
+  seoTitle?: string;
+  metaDescription?: string;
+  status?: 'draft' | 'published' | 'pending' | 'approved' | 'rejected';
+  publishedAt?: string | null;
+  updatedAt?: string;
 }
 
 export type WebinarType = 'free' | 'paid';

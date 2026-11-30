@@ -3,6 +3,7 @@ import { X, Calendar, Clock, Timer, UserCheck, CheckCircle2, ArrowRight } from '
 import { Webinar } from '../../types';
 import { useScrollLock } from '../../utils/useScrollLock';
 import { parseWebinarContent, splitExploreTopic } from '../../utils/webinarContent';
+import { resolveWebinarPricing } from '../../utils/webinarPricing';
 
 interface WebinarDetailsModalProps {
   webinar: Webinar | null;
@@ -57,20 +58,9 @@ export const WebinarDetailsModal: React.FC<WebinarDetailsModalProps> = ({
   useScrollLock(isOpen);
   if (!isOpen || !webinar) return null;
 
-  const rawPrice = webinar.price;
-  const numPrice = typeof rawPrice === 'number'
-    ? rawPrice
-    : Number(String(rawPrice || '').replace(/[^0-9.]/g, ''));
-  const isPaid = (typeof rawPrice === 'number' && rawPrice > 0) ||
-    (!isNaN(numPrice) && numPrice > 0) ||
-    webinar.type === 'paid';
-  const priceValue = typeof rawPrice === 'number' && rawPrice > 0
-    ? rawPrice
-    : !isNaN(numPrice) && numPrice > 0
-    ? numPrice
-    : 499;
-  const isFree = !isPaid;
-  const priceDisplay = isFree ? 'FREE' : `₹${priceValue}`;
+  const pricing = resolveWebinarPricing(webinar);
+  const isFree = pricing.isFree;
+  const priceDisplay = pricing.formattedAmount;
 
   const dateParts = parseDateBadge(webinar.date);
 

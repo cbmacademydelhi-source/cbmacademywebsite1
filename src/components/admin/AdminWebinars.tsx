@@ -278,6 +278,14 @@ export const AdminWebinars: React.FC = () => {
       true
     );
 
+    const selectedType = editWebinar.type || 'free';
+    const parsedPrice = selectedType === 'free' ? 0 : parseWebinarPrice(editWebinar.price);
+
+    if (selectedType === 'paid' && parsedPrice <= 0) {
+      showToast('error', 'Please enter a valid price greater than ₹0 for a paid masterclass.');
+      return;
+    }
+
     const payload: Omit<Webinar, 'id' | 'createdAt'> & { id?: string } = {
       ...(editWebinar.id ? { id: editWebinar.id } : {}),
       title: editWebinar.title.trim(),
@@ -285,8 +293,8 @@ export const AdminWebinars: React.FC = () => {
       introduction: cleanIntro,
       whatYouWillExplore: cleanExplore,
       posterUrl: editWebinar.posterUrl?.trim() || DEFAULT_WEBINAR_POSTER,
-      type: editWebinar.type || 'free',
-      price: editWebinar.price || undefined,
+      type: selectedType,
+      price: selectedType === 'paid' ? parsedPrice : 'FREE',
       date: normalizedDate,
       time: editWebinar.time,
       duration: editWebinar.duration || '60 Minutes',
@@ -985,7 +993,14 @@ export const AdminWebinars: React.FC = () => {
                   <label className="font-semibold text-slate-700 block mb-1">Type</label>
                   <select
                     value={editWebinar.type || 'free'}
-                    onChange={(e) => setEditWebinar({ ...editWebinar, type: e.target.value as any })}
+                    onChange={(e) => {
+                      const nextType = e.target.value as 'free' | 'paid';
+                      setEditWebinar({
+                        ...editWebinar,
+                        type: nextType,
+                        price: nextType === 'free' ? '' : editWebinar.price,
+                      });
+                    }}
                     className="w-full p-2 border border-slate-200 rounded-lg bg-white"
                   >
                     <option value="free">Free Access</option>
@@ -995,11 +1010,20 @@ export const AdminWebinars: React.FC = () => {
                 <div>
                   <label className="font-semibold text-slate-700 block mb-1">Price (₹, if paid)</label>
                   <input
-                    type="text"
-                    value={editWebinar.price || ''}
+                    type="number"
+                    min="1"
+                    step="any"
+                    disabled={(editWebinar.type || 'free') === 'free'}
+                    value={
+                      (editWebinar.type || 'free') === 'free'
+                        ? ''
+                        : typeof editWebinar.price === 'number'
+                        ? String(editWebinar.price)
+                        : String(editWebinar.price || '').replace(/[^0-9.]/g, '')
+                    }
                     onChange={(e) => setEditWebinar({ ...editWebinar, price: e.target.value })}
-                    placeholder="e.g. 499"
-                    className="w-full p-2 border border-slate-200 rounded-lg"
+                    placeholder="Enter amount in ₹"
+                    className="w-full p-2 border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-400"
                   />
                 </div>
               </div>

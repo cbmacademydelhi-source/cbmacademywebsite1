@@ -4,6 +4,7 @@ import { Webinar } from '../../types';
 import { useScrollLock } from '../../utils/useScrollLock';
 import { useSiteImage } from '../../context/SiteMediaContext';
 import { isSafeMediaUrl } from '../../data/siteMediaSlots';
+import { resolveWebinarPricing } from '../../utils/webinarPricing';
 
 interface WebinarPromoPopupProps {
   upcomingWebinar?: Webinar | null;
@@ -133,20 +134,10 @@ export const WebinarPromoPopup: React.FC<WebinarPromoPopupProps> = ({
 
   if (!isOpen) return null;
 
-  const rawPrice = activeWebinar.price;
-  const numPrice = typeof rawPrice === 'number'
-    ? rawPrice
-    : Number(String(rawPrice || '').replace(/[^0-9.]/g, ''));
-  const isPaid = (typeof rawPrice === 'number' && rawPrice > 0) ||
-    (!isNaN(numPrice) && numPrice > 0) ||
-    activeWebinar.type === 'paid';
-  const priceValue = typeof rawPrice === 'number' && rawPrice > 0
-    ? rawPrice
-    : !isNaN(numPrice) && numPrice > 0
-    ? numPrice
-    : 499;
-  const isFree = !isPaid;
-  const priceDisplay = isFree ? 'FREE' : `PAID • ₹${priceValue}`;
+  const pricing = resolveWebinarPricing(activeWebinar);
+  const isPaid = pricing.isPaid;
+  const isFree = pricing.isFree;
+  const priceDisplay = pricing.badgeText;
 
   const dateParts = parseDateBadge(activeWebinar.date);
   const formattedDate = formatDisplayDate(activeWebinar.date);
@@ -162,7 +153,7 @@ export const WebinarPromoPopup: React.FC<WebinarPromoPopupProps> = ({
     >
       <div
         id="webinar-promo-popup-card"
-        className="relative w-full max-w-lg overflow-hidden rounded-2xl bg-white shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto"
+        className="relative w-full max-w-lg sm:max-w-2xl overflow-hidden rounded-2xl bg-white shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <button
@@ -177,22 +168,19 @@ export const WebinarPromoPopup: React.FC<WebinarPromoPopupProps> = ({
 
         {/* Photo on Left, Details on Right */}
         <div className="flex flex-col sm:flex-row items-stretch">
-          <div className="relative w-full sm:w-[190px] shrink-0 bg-slate-900 min-h-[160px] sm:min-h-full overflow-hidden">
+          <div className="relative w-full sm:w-[270px] md:w-[320px] shrink-0 bg-slate-950 flex items-center justify-center overflow-hidden">
             <img
               key={`${activeWebinar.id}-${displayImageUrl}`}
               src={displayImageUrl}
               alt={activeWebinar.title ? `${activeWebinar.title} - CBM Academy Featured Live Webinar` : 'CBM Academy Featured Live Webinar'}
               title={activeWebinar.title || 'CBM Academy Featured Live Webinar'}
-              width={800}
-              height={450}
               loading="eager"
               decoding="async"
-              className="h-full w-full object-cover"
+              className="block w-full h-auto max-h-[260px] sm:max-h-[340px] object-contain"
               referrerPolicy="no-referrer"
             />
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950/60 via-transparent to-black/20" />
 
-            <div className="absolute top-3 left-3 flex flex-col items-center justify-center rounded-xl bg-white/95 px-2.5 py-1 shadow-sm border border-slate-200/60">
+            <div className="pointer-events-none absolute top-3 left-3 flex flex-col items-center justify-center rounded-xl bg-white/95 px-2.5 py-1 shadow-sm border border-slate-200/60">
               <span className="text-[9px] font-black uppercase tracking-wider text-[#FF6B00]">
                 {dateParts.month}
               </span>
@@ -201,7 +189,7 @@ export const WebinarPromoPopup: React.FC<WebinarPromoPopupProps> = ({
               </span>
             </div>
 
-            <div className="absolute bottom-2.5 left-2.5">
+            <div className="pointer-events-none absolute bottom-2.5 left-2.5">
               <span className={`rounded-md px-2 py-0.5 text-[10px] font-bold text-white shadow-xs ${
                 isPaid ? 'bg-[#FF6B00]' : 'bg-emerald-600'
               }`}>

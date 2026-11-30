@@ -61,13 +61,16 @@ export interface AdminBlog {
   excerpt: string;
   content: string;
   category: string;
+  tags?: string[];
   author: string;
   author_role?: string;
   read_time: string;
   image_url: string;
-  status: 'pending' | 'approved' | 'rejected';
+  seo_title?: string | null;
+  meta_description?: string | null;
+  status: 'draft' | 'published' | 'pending' | 'approved' | 'rejected';
   rejection_reason?: string | null;
-  published_at?: string;
+  published_at?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -526,15 +529,25 @@ export async function deleteAdminJob(id: string): Promise<boolean> {
 // ==============================================================================
 // BLOGS
 // ==============================================================================
-export async function getAdminBlogs(): Promise<AdminBlog[]> {
-  const supabase = getSupabaseServer();
+function normalizeBlogSlugServer(rawSlug: string, fallbackTitle: string, fallbackId: string): string {
+  const source = (rawSlug || fallbackTitle || fallbackId).trim().toLowerCase();
+  const slug = source
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/(^-|-$)+/g, '');
+  return slug || fallbackId.toLowerCase();
+}
+
+export async function getAdminBlogs(authToken?: string): Promise<AdminBlog[]> {
+  const supabase = getSupabaseForRequest(authToken);
   if (supabase) {
     try {
       const { data, error } = await supabase
         .from('blogs')
         .select('*')
         .order('created_at', { ascending: false });
-      if (!error && data && data.length > 0) {
+      if (!error && Array.isArray(data)) {
         return data as AdminBlog[];
       }
     } catch {}
@@ -543,36 +556,108 @@ export async function getAdminBlogs(): Promise<AdminBlog[]> {
 }
 
 export async function getPublicApprovedBlogs(): Promise<AdminBlog[]> {
-  const all = await getAdminBlogs();
-  return all.filter((b) => b.status === 'approved');
+  const supabase = getSupabaseServer();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('blogs')
+        .select('*')
+        .in('status', ['published', 'approved'])
+        .order('published_at', { ascending: false });
+      if (!error && Array.isArray(data)) {
+        return data as AdminBlog[];
+      }
+    } catch {}
+  }
+  return store.blogs.filter((b) => b.status === 'published' || b.status === 'approved');
 }
 
-export async function saveAdminBlog(blog: Partial<AdminBlog>): Promise<AdminBlog> {
+export async function saveAdminBlog(
+  blog: Partial<AdminBlog>,
+  authToken?: string
+): Promise<AdminBlog> {
   const now = new Date().toISOString();
-  const id = blog.id || `blog-${Date.now()}`;
+  const id = (blog.id || '').trim() || `blog-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+  const normalizedStatus: AdminBlog['status'] =
+    blog.status === 'published' ||
+    blog.status === 'draft' ||
+    blog.status === 'approved' ||
+    blog.status === 'pending' ||
+    blog.status === 'rejected'
+      ? blog.status
+      : 'draft';
+
+  const isPublished = normalizedStatus === 'published' || normalizedStatus === 'approved';
+  const tags = Array.isArray(blog.tags)
+    ? blog.tags.map((t) => String(t).trim()).filter(Boolean)
+    : [];
+
   const record: AdminBlog = {
     id,
-    title: blog.title || 'Untitled Post',
-    slug: blog.slug || blog.title?.toLowerCase().replace(/[^a-z0-9]+/g, '-') || id,
-    excerpt: blog.excerpt || '',
-    content: blog.content || blog.excerpt || '',
-    category: blog.category || 'Digital Marketing',
-    author: blog.author || 'CBM Academy Faculty',
-    read_time: blog.read_time || '5 min read',
-    image_url: blog.image_url || 'https://images.unsplash.com/photo-1460925895917-afdab827c52f?auto=format&fit=crop&w=800&q=80',
-    status: blog.status || 'approved',
+    title: String(blog.title || 'Untitled Post').trim(),
+    slug: normalizeBlogSlugServer(String(blog.slug || ''), String(blog.title || ''), id),
+    excerpt: String(blog.excerpt || '').trim(),
+    content: String(blog.content || blog.excerpt || '').trim(),
+    category: String(blog.category || 'Digital Marketing').trim() || 'Digital Marketing',
+    tags,
+    author: String(blog.author || 'CBM Academy Faculty').trim() || 'CBM Academy Faculty',
+    author_role: String(blog.author_role || 'Digital Marketing Mentor').trim(),
+    read_time: String(blog.read_time || '5 min read').trim() || '5 min read',
+    image_url:
+      String(blog.image_url || '').trim() ||
+      'https://images.unsplash.com/photo-1460925895917-afdab827c52f?auto=format&fit=crop&w=1200&q=80',
+    seo_title: blog.seo_title ? String(blog.seo_title).trim() : null,
+    meta_description: blog.meta_description ? String(blog.meta_description).trim() : null,
+    status: normalizedStatus,
     rejection_reason: blog.rejection_reason || null,
-    published_at: blog.published_at || now,
+    published_at: isPublished ? blog.published_at || now : blog.published_at || null,
     created_at: blog.created_at || now,
     updated_at: now,
   };
 
-  const supabase = getSupabaseServer();
+  const supabase = getSupabaseForRequest(authToken);
   if (supabase) {
     try {
-      await supabase.from('blogs').upsert([record], { onConflict: 'id' });
-    } catch (err) {
-      console.warn('[Supabase Blogs Upsert Notice]:', err);
+      let { data, error } = await supabase
+        .from('blogs')
+        .upsert([record], { onConflict: 'id' })
+        .select()
+        .maybeSingle();
+
+      if (error && (error.code === 'PGRST204' || error.code === '42703' || /column/i.test(error.message || ''))) {
+        const legacyPayload = {
+          id: record.id,
+          title: record.title,
+          slug: record.slug,
+          excerpt: record.excerpt,
+          content: record.content,
+          category: record.category,
+          author: record.author,
+          read_time: record.read_time,
+          image_url: record.image_url,
+          status: isPublished ? 'approved' : 'pending',
+          published_at: record.published_at,
+          created_at: record.created_at,
+          updated_at: record.updated_at,
+        };
+        const retry = await supabase
+          .from('blogs')
+          .upsert([legacyPayload], { onConflict: 'id' })
+          .select()
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && data) {
+        return { ...record, ...(data as AdminBlog) };
+      }
+      if (error) {
+        throw new Error(error.message || 'Failed to save blog post to database.');
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Blogs Upsert Notice]:', err?.message || err);
+      throw err;
     }
   }
 
@@ -586,12 +671,13 @@ export async function saveAdminBlog(blog: Partial<AdminBlog>): Promise<AdminBlog
   return record;
 }
 
-export async function deleteAdminBlog(id: string): Promise<boolean> {
-  const supabase = getSupabaseServer();
+export async function deleteAdminBlog(id: string, authToken?: string): Promise<boolean> {
+  const supabase = getSupabaseForRequest(authToken);
   if (supabase) {
-    try {
-      await supabase.from('blogs').delete().eq('id', id);
-    } catch {}
+    const { error } = await supabase.from('blogs').delete().eq('id', id);
+    if (error) {
+      throw new Error(error.message || 'Failed to delete blog post from database.');
+    }
   }
   store.blogs = store.blogs.filter((b) => b.id !== id);
   saveStore();

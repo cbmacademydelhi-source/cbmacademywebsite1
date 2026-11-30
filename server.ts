@@ -34,6 +34,7 @@ import {
   getRazorpayKeyId,
   createOrder,
   verifyPaymentSignature,
+  fetchRazorpayPayment,
   createRazorpayQrCode,
   verifyWebhookSignature,
 } from './server/razorpayServer.ts';
@@ -75,6 +76,7 @@ import {
   getPublicSiteMedia,
   saveUploadedSiteMedia,
   saveUploadedWebinarImage,
+  saveUploadedBlogImage,
   resetSiteMediaSlot,
 } from './server/siteMediaServer.ts';
 
@@ -361,6 +363,46 @@ app.post(
       return res.status(status).json({
         success: false,
         message: err?.message || 'Failed to upload webinar image.',
+      });
+    }
+  }
+);
+
+// Dedicated admin-only upload route for Blog Featured images (20 MB JSON limit)
+app.post(
+  '/api/admin/blogs/upload-image',
+  (req, res, next) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    siteMediaUploadJsonParser(req, res, (err: any) => {
+      if (err) {
+        const isTooLarge = err?.type === 'entity.too.large' || err?.status === 413;
+        return res.status(isTooLarge ? 413 : 400).json({
+          success: false,
+          message: isTooLarge
+            ? 'Image payload exceeds the 10 MB maximum file size.'
+            : 'Invalid JSON upload payload.',
+        });
+      }
+      next();
+    });
+  },
+  requireAdminAuth,
+  async (req, res) => {
+    try {
+      const { imageData } = req.body || {};
+      const bearerToken = extractBearerToken(req);
+      const result = await saveUploadedBlogImage(imageData, bearerToken);
+      return res.status(200).json({
+        success: true,
+        url: result.url,
+        updatedAt: result.updatedAt,
+        storage: result.storage,
+      });
+    } catch (err: any) {
+      const status = typeof err?.status === 'number' ? err.status : 500;
+      return res.status(status).json({
+        success: false,
+        message: err?.message || 'Failed to upload blog image.',
       });
     }
   }
@@ -788,23 +830,41 @@ app.post('/api/webinars/create-order', async (req, res) => {
     }
 
     const dbWebinar = await getWebinarById(webinarId);
-    const requestedPrice = typeof req.body.price === 'number' && req.body.price > 0
-      ? req.body.price
-      : Number(String(req.body.price || '').replace(/[^0-9.]/g, ''));
-
-    const webinar: ServerWebinarRecord = dbWebinar || {
-      id: webinarId,
-      title: req.body.webinarTitle || 'Paid Masterclass',
-      description: '',
-      price: !isNaN(requestedPrice) && requestedPrice > 0 ? requestedPrice : 499,
-      capacity: 100,
-      duration_minutes: 90,
-      status: 'published',
-      timezone: 'Asia/Kolkata',
-      start_datetime: new Date().toISOString(),
-      meeting_url: null,
-      whatsapp_group_url: null,
+    const parsePositiveInr = (val: unknown): number => {
+      if (typeof val === 'number') {
+        return Number.isFinite(val) && val > 0 ? Math.round(val * 100) / 100 : 0;
+      }
+      const cleaned = String(val || '').replace(/[^0-9.]/g, '');
+      const parsed = cleaned ? Number(cleaned) : 0;
+      return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) / 100 : 0;
     };
+
+    const requestedPrice = parsePositiveInr(req.body.price ?? req.body.amount ?? req.body.amountInINR);
+
+    if (!dbWebinar) {
+      return res.status(404).json({
+        success: false,
+        message: 'Selected webinar could not be found. Please refresh the page and try again.',
+      });
+    }
+
+    const dbPrice = parsePositiveInr(dbWebinar.price);
+    if (dbPrice <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'This webinar is free and does not require online payment.',
+      });
+    }
+
+    if (requestedPrice > 0 && Math.abs(requestedPrice - dbPrice) > 0.01) {
+      return res.status(400).json({
+        success: false,
+        code: 'PRICE_MISMATCH',
+        message: `Webinar price has updated to ₹${dbPrice}. Please refresh the page and try again.`,
+      });
+    }
+
+    const webinar: ServerWebinarRecord = dbWebinar;
 
     // Capacity check
     if (typeof webinar.capacity === 'number' && webinar.capacity > 0) {
@@ -836,13 +896,8 @@ app.post('/api/webinars/create-order', async (req, res) => {
       console.warn('[Server] Existing check notice:', existErr);
     }
 
-    // Prefer authoritative DB webinar price over client-supplied price
-    const dbPrice = dbWebinar
-      ? Number(String(dbWebinar.price || '').replace(/[^0-9.]/g, ''))
-      : NaN;
-    const amountInINR = !isNaN(dbPrice) && dbPrice > 0
-      ? dbPrice
-      : (!isNaN(requestedPrice) && requestedPrice > 0 ? requestedPrice : 499);
+    // Always use the authoritative database webinar price (never fall back to a hardcoded default)
+    const amountInINR = dbPrice;
 
     const registrationId = `reg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const receiptId = `rcpt_${Date.now().toString().slice(-8)}_${Math.random().toString(36).substring(2, 6)}`;
@@ -1061,15 +1116,65 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
     }
 
     const existingReg = await getRegistrationByIdOrRef(registrationId || razorpay_order_id);
-    const dbWebinarForVerify = req.body.webinarId ? await getWebinarById(req.body.webinarId) : null;
-    const webinarPrice =
-      (existingReg && typeof existingReg.amount === 'number' && existingReg.amount > 0
-        ? existingReg.amount
-        : null) ||
-      (dbWebinarForVerify && typeof dbWebinarForVerify.price === 'number' && dbWebinarForVerify.price > 0
-        ? dbWebinarForVerify.price
-        : null) ||
-      (typeof amount === 'number' && amount > 0 ? amount : 499);
+    const dbWebinarForVerify = req.body.webinarId
+      ? await getWebinarById(req.body.webinarId)
+      : existingReg?.webinar_id
+      ? await getWebinarById(existingReg.webinar_id)
+      : null;
+
+    const parsePositiveInr = (val: unknown): number => {
+      if (typeof val === 'number') {
+        return Number.isFinite(val) && val > 0 ? Math.round(val * 100) / 100 : 0;
+      }
+      const cleaned = String(val || '').replace(/[^0-9.]/g, '');
+      const parsed = cleaned ? Number(cleaned) : 0;
+      return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) / 100 : 0;
+    };
+
+    const authoritativeExpectedPrice =
+      parsePositiveInr(dbWebinarForVerify?.price) ||
+      parsePositiveInr(existingReg?.amount) ||
+      parsePositiveInr(amount);
+
+    if (authoritativeExpectedPrice <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not verify the webinar fee amount for this payment.',
+      });
+    }
+
+    let verifiedPaidPrice = authoritativeExpectedPrice;
+    try {
+      const rzpPayment: any = await fetchRazorpayPayment(razorpay_payment_id);
+      if (rzpPayment) {
+        if (rzpPayment.order_id && rzpPayment.order_id !== razorpay_order_id) {
+          await markRegistrationPaymentFailed(registrationId || razorpay_order_id);
+          return res.status(400).json({
+            success: false,
+            message: 'Payment verification failed. Order ID mismatch.',
+          });
+        }
+        const paidPaise = Number(rzpPayment.amount || 0);
+        const expectedPaise = Math.round(authoritativeExpectedPrice * 100);
+        if (paidPaise > 0 && paidPaise !== expectedPaise) {
+          console.error(
+            `[Server] Payment amount mismatch for ${razorpay_payment_id}: paid ${paidPaise} paise vs expected ${expectedPaise} paise`
+          );
+          await markRegistrationPaymentFailed(registrationId || razorpay_order_id);
+          return res.status(400).json({
+            success: false,
+            message: 'Payment verification failed due to amount mismatch.',
+          });
+        }
+        if (paidPaise > 0) {
+          verifiedPaidPrice = Math.round(paidPaise) / 100;
+        }
+      }
+    } catch (fetchErr: any) {
+      console.warn('[Server] Razorpay payment fetch verification notice:', fetchErr?.message || fetchErr);
+    }
+
+    const webinarPrice = verifiedPaidPrice;
 
     const approval = await approveRegistrationPayment({
       registrationId,
@@ -1077,7 +1182,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       paymentId: razorpay_payment_id,
       signature: razorpay_signature,
       paidAmount: webinarPrice,
-      expectedAmount: webinarPrice,
+      expectedAmount: authoritativeExpectedPrice,
     });
 
     let reg = approval.registration;
@@ -1427,9 +1532,10 @@ app.get('/api/public/jobs', async (_req, res) => {
 });
 
 // BLOGS ADMIN
-app.get('/api/admin/blogs', requireAdminAuth, async (_req, res) => {
+app.get('/api/admin/blogs', requireAdminAuth, async (req, res) => {
   try {
-    const blogs = await getAdminBlogs();
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const blogs = await getAdminBlogs(extractBearerToken(req));
     return res.status(200).json({ success: true, blogs });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
@@ -1438,7 +1544,7 @@ app.get('/api/admin/blogs', requireAdminAuth, async (_req, res) => {
 
 app.post('/api/admin/blogs', requireAdminAuth, async (req, res) => {
   try {
-    const saved = await saveAdminBlog(req.body);
+    const saved = await saveAdminBlog(req.body, extractBearerToken(req));
     return res.status(200).json({ success: true, blog: saved });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
@@ -1447,16 +1553,17 @@ app.post('/api/admin/blogs', requireAdminAuth, async (req, res) => {
 
 app.delete('/api/admin/blogs/:id', requireAdminAuth, async (req, res) => {
   try {
-    await deleteAdminBlog(req.params.id);
+    await deleteAdminBlog(req.params.id, extractBearerToken(req));
     return res.status(200).json({ success: true, message: 'Blog post deleted successfully' });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// PUBLIC BLOGS (ONLY APPROVED)
+// PUBLIC BLOGS (ONLY PUBLISHED / APPROVED)
 app.get('/api/public/blogs', async (_req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const blogs = await getPublicApprovedBlogs();
     return res.status(200).json({ success: true, blogs });
   } catch (err: any) {

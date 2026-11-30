@@ -46,15 +46,23 @@ export function getRazorpayClient(): Razorpay {
 }
 
 export interface CreateOrderParams {
-  amountInINR: number; // e.g. 499
+  amountInINR: number;
   receipt: string;
   notes?: Record<string, string>;
 }
 
 export async function createOrder({ amountInINR, receipt, notes }: CreateOrderParams) {
-  const numericAmount = typeof amountInINR === 'number' && !isNaN(amountInINR)
-    ? amountInINR
-    : Number(String(amountInINR || '').replace(/[^0-9.]/g, '')) || 499;
+  const numericAmount =
+    typeof amountInINR === 'number' && Number.isFinite(amountInINR)
+      ? Math.round(amountInINR * 100) / 100
+      : Number(String(amountInINR || '').replace(/[^0-9.]/g, ''));
+
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    const err = new Error('Invalid payment amount. Webinar price must be greater than ₹0.');
+    (err as any).statusCode = 400;
+    throw err;
+  }
+
   const amountInPaise = Math.round(numericAmount * 100);
   const razorpay = getRazorpayClient();
 

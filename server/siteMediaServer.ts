@@ -740,3 +740,122 @@ export async function saveUploadedWebinarImage(
     storage: 'supabase',
   };
 }
+
+/**
+ * Validates and uploads a Blog Featured Image to the existing Supabase Storage
+ * `site-media` bucket under `blogs/` so it persists globally across all devices.
+ */
+export async function saveUploadedBlogImage(
+  base64Payload: string,
+  authToken?: string
+): Promise<{
+  url: string;
+  updatedAt: string;
+  mime: string;
+  sizeBytes: number;
+  storage: 'supabase';
+}> {
+  if (typeof base64Payload !== 'string' || !base64Payload.trim()) {
+    const err = new Error('Image data is required.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const cleanedBase64 = base64Payload.replace(/^data:[^;]+;base64,/i, '').trim();
+
+  if (cleanedBase64.length > Math.ceil(MAX_IMAGE_BYTES * 1.4)) {
+    const err = new Error('Image exceeds the 10 MB maximum file size.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const buffer = Buffer.from(cleanedBase64, 'base64');
+  if (!buffer || buffer.length === 0) {
+    const err = new Error('Uploaded file could not be decoded.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    const err = new Error('Image exceeds the 10 MB maximum file size.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const detected = detectImageFormatFromMagicBytes(buffer);
+  if (!detected) {
+    const err = new Error(
+      'Unsupported file format. Only valid PNG, JPG, WebP, or GIF images are allowed.'
+    );
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const safeToken = crypto.randomBytes(6).toString('hex');
+  const safeFilename = `blog_${Date.now()}_${safeToken}.${detected.ext}`;
+  const updatedAt = new Date().toISOString();
+
+  const { client, hasServiceRole } = getSupabaseClientForMedia(authToken);
+  if (!client) {
+    const err = new Error('Cloud storage is not configured.');
+    (err as any).status = 502;
+    throw err;
+  }
+
+  const storagePath = `blogs/${safeFilename}`;
+  const attemptUpload = async () =>
+    withTimeout(
+      client.storage.from(SITE_MEDIA_BUCKET).upload(storagePath, buffer, {
+        contentType: detected.mime,
+        cacheControl: '31536000',
+        upsert: true,
+      }),
+      15000
+    );
+
+  let { error } = await attemptUpload();
+
+  if (error && hasServiceRole && /bucket not found/i.test(error.message || '')) {
+    const { error: createErr } = await withTimeout(
+      client.storage.createBucket(SITE_MEDIA_BUCKET, {
+        public: true,
+        fileSizeLimit: MAX_IMAGE_BYTES,
+        allowedMimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+      }),
+      5000
+    );
+    if (!createErr || /already exists/i.test(createErr.message || '')) {
+      const retry = await attemptUpload();
+      error = retry.error;
+    }
+  }
+
+  if (error) {
+    const rawMsg = error.message || 'Storage upload failed.';
+    const err = new Error(
+      /row-level security|unauthorized|permission|not allowed/i.test(rawMsg)
+        ? 'Storage denied upload permission. Sign in with your Admin account and ensure storage policies are configured.'
+        : `Blog image upload failed: ${rawMsg}`
+    );
+    (err as any).status = /row-level security|unauthorized|permission/i.test(rawMsg) ? 403 : 502;
+    throw err;
+  }
+
+  const { data: pubData } = client.storage
+    .from(SITE_MEDIA_BUCKET)
+    .getPublicUrl(storagePath);
+
+  if (!pubData?.publicUrl || !isSafeMediaUrl(pubData.publicUrl)) {
+    const err = new Error('Blog image uploaded but public URL could not be generated.');
+    (err as any).status = 502;
+    throw err;
+  }
+
+  return {
+    url: pubData.publicUrl,
+    updatedAt,
+    mime: detected.mime,
+    sizeBytes: buffer.length,
+    storage: 'supabase',
+  };
+}

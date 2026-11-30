@@ -4,6 +4,7 @@ import { Webinar } from '../../types';
 import { supabase } from '../../lib/supabase';
 import { apiFetch } from '../../utils/apiConfig';
 import { useScrollLock } from '../../utils/useScrollLock';
+import { resolveWebinarPricing, formatInrAmount } from '../../utils/webinarPricing';
 
 export interface WebinarRegisterModalProps {
   isOpen: boolean;
@@ -42,6 +43,7 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
     date: string;
     time: string;
     duration: string;
+    paidAmount?: number;
   } | null>(null);
 
   // Reset form when modal opens or active webinar changes
@@ -77,24 +79,12 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
   const webinarDuration = activeWebinar?.duration || '60 mins';
   const webinarId = activeWebinar?.id || 'webinar-live-masterclass';
 
-  // Dynamic pricing calculation from activeWebinar
-  const rawPrice = activeWebinar?.price;
-  const numPrice = typeof rawPrice === 'number'
-    ? rawPrice
-    : Number(String(rawPrice || '').replace(/[^0-9.]/g, ''));
-
-  // FREE ONLY when price is explicitly 0, '0', 'FREE', or webinar.type is 'free' (and numeric price is not > 0)
-  const isPaid = (typeof rawPrice === 'number' && rawPrice > 0) ||
-    (!isNaN(numPrice) && numPrice > 0) ||
-    activeWebinar?.type === 'paid';
-
-  const priceValue = typeof rawPrice === 'number' && rawPrice > 0
-    ? rawPrice
-    : !isNaN(numPrice) && numPrice > 0
-    ? numPrice
-    : 499;
-
-  const displayPrice = isPaid ? `₹${priceValue}` : 'FREE';
+  // Dynamic pricing calculation strictly from activeWebinar (zero hardcoded fallback)
+  const pricing = resolveWebinarPricing(activeWebinar);
+  const isPaid = pricing.isPaid;
+  const priceValue = pricing.priceValue;
+  const expectedAmountInPaise = pricing.amountInPaise;
+  const displayPrice = pricing.formattedAmount;
 
   const validatePhone = (value: string): boolean => {
     const cleaned = value.replace(/[\s\-\(\)\+]/g, '');
@@ -150,27 +140,62 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
     // 1. PAID WEBINAR FLOW (Razorpay Checkout & Server Verification)
     // =========================================================================
     if (isPaid) {
-      try {
-        // Step A: Create order on server with dynamic webinar price
-        const orderRes = await apiFetch('https://cxeztssvgaeytdljoned.supabase.co/functions/v1/create-razorpay-order', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            webinarId,
-            webinarTitle,
-            fullName: cleanFullName,
-            email: cleanEmail,
-            whatsappNumber: cleanPhone,
-            phone: cleanPhone,
-            price: priceValue,
-            date: webinarDate,
-            time: webinarTime,
-            duration: webinarDuration,
-            type: 'paid',
-          }),
-        });
+      if (priceValue <= 0 || expectedAmountInPaise <= 0) {
+        setIsSubmitting(false);
+        setServerError('Invalid webinar fee amount. Please refresh the page and try again.');
+        return;
+      }
 
-        const orderData = await orderRes.json().catch(() => null);
+      try {
+        const orderPayload = {
+          webinarId,
+          webinarTitle,
+          fullName: cleanFullName,
+          email: cleanEmail,
+          whatsappNumber: cleanPhone,
+          phone: cleanPhone,
+          price: priceValue,
+          amount: priceValue,
+          amountInINR: priceValue,
+          date: webinarDate,
+          time: webinarTime,
+          duration: webinarDuration,
+          type: 'paid',
+        };
+
+        // Step A: Create order on payment endpoint using the exact webinar price
+        const requestOrder = async (endpoint: string) => {
+          const res = await apiFetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(orderPayload),
+          });
+          const data = await res.json().catch(() => null);
+          return { res, data };
+        };
+
+        let { res: orderRes, data: orderData } = await requestOrder(
+          'https://cxeztssvgaeytdljoned.supabase.co/functions/v1/create-razorpay-order'
+        );
+
+        const isOrderAmountMatching = (data: any): boolean => {
+          if (!data?.success || !data?.orderId) return false;
+          const returnedPaise = Number(data.amount);
+          return Number.isFinite(returnedPaise) && returnedPaise === expectedAmountInPaise;
+        };
+
+        // If the primary endpoint failed or returned a mismatched order amount, try the server order route
+        if (!orderRes.ok || !isOrderAmountMatching(orderData)) {
+          try {
+            const fallbackAttempt = await requestOrder('/api/webinars/create-order');
+            if (fallbackAttempt.res.ok && isOrderAmountMatching(fallbackAttempt.data)) {
+              orderRes = fallbackAttempt.res;
+              orderData = fallbackAttempt.data;
+            }
+          } catch {
+            // Keep primary response for accurate error reporting below
+          }
+        }
 
         if (!orderRes.ok || !orderData?.success || !orderData?.orderId) {
           const errMsg =
@@ -180,6 +205,16 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
               ? 'Please verify your registration details and try again.'
               : 'Failed to initiate secure payment order. Please try again.');
           throw new Error(errMsg);
+        }
+
+        const returnedAmountInPaise = Number(orderData.amount);
+        if (!Number.isFinite(returnedAmountInPaise) || returnedAmountInPaise !== expectedAmountInPaise) {
+          const returnedInr = Number.isFinite(returnedAmountInPaise)
+            ? formatInrAmount(returnedAmountInPaise / 100)
+            : 'unknown amount';
+          throw new Error(
+            `Payment amount verification failed (expected ${displayPrice}, gateway returned ${returnedInr}). Checkout was paused for your protection. Please contact CBM Academy admissions.`
+          );
         }
 
         // Step B: Ensure Razorpay Checkout script is ready
@@ -282,6 +317,10 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
               const verifyData = await verifyRes.json().catch(() => null);
 
               if (verifyRes.ok && verifyData?.success) {
+                const confirmedPaidAmount =
+                  typeof verifyData.amount === 'number' && verifyData.amount > 0
+                    ? verifyData.amount
+                    : priceValue;
                 setSubmittedData({
                   name: cleanFullName,
                   email: cleanEmail,
@@ -290,6 +329,7 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   date: webinarDate,
                   time: webinarTime,
                   duration: webinarDuration,
+                  paidAmount: confirmedPaidAmount,
                 });
                 setIsSuccess(true);
               } else {
@@ -556,7 +596,11 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   </div>
                   <div className="col-span-2 text-[11px] text-slate-500 flex items-center justify-between">
                     <span>Duration: <span className="font-semibold text-slate-700">{submittedData.duration}</span></span>
-                    <span className="font-extrabold text-[#072B57]">{isPaid ? `PAID • ${displayPrice}` : 'FREE'}</span>
+                    <span className="font-extrabold text-[#072B57]">
+                      {isPaid
+                        ? `PAID • ${formatInrAmount(submittedData.paidAmount ?? priceValue)}`
+                        : 'FREE'}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -778,8 +822,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
 
               <p className="text-center text-[11px] text-slate-400">
                 {isPaid
-                  ? `Official Live Masterclass (${displayPrice}) • Details will be recorded in Supabase and shared to your email.`
-                  : '100% Free Live Session • Details will be recorded in Supabase and shared to your email.'}
+                  ? `Official Live Masterclass (${displayPrice}) • Confirmation and joining details will be sent to your email.`
+                  : '100% Free Live Session • Confirmation and joining details will be sent to your email.'}
               </p>
             </form>
           )}

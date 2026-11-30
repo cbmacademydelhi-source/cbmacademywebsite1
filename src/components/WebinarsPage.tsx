@@ -15,6 +15,7 @@ import {
   WEBINAR_UPDATE_EVENT,
 } from '../services/webinarStorage';
 import { parseWebinarContent } from '../utils/webinarContent';
+import { resolveWebinarPricing } from '../utils/webinarPricing';
 import { WebinarDetailsModal } from './webinars/WebinarDetailsModal';
 import { WebinarRegisterModal } from './webinars/WebinarRegisterModal';
 
@@ -256,13 +257,13 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
                     loading="eager"
                   />
                   <div className="absolute top-2.5 left-2.5">
-                    {latestWebinar.type === 'free' ? (
+                    {resolveWebinarPricing(latestWebinar).isFree ? (
                       <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-xs">
                         FREE
                       </span>
                     ) : (
                       <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wider bg-orange-50 text-[#FF6B00] border border-orange-200 shadow-xs">
-                        PAID • ₹{latestWebinar.price || 499}
+                        {resolveWebinarPricing(latestWebinar).badgeText}
                       </span>
                     )}
                   </div>
@@ -301,14 +302,14 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
                   {/* Footer actions */}
                   <div className="flex items-center justify-between gap-2 pt-2.5 mt-2 border-t border-gray-100">
                     <div>
-                      {latestWebinar.type === 'free' ? (
+                      {resolveWebinarPricing(latestWebinar).isFree ? (
                         <span className="text-[11px] sm:text-xs font-bold text-emerald-600 uppercase tracking-wide">
                           Free
                         </span>
                       ) : (
                         <div className="flex items-baseline gap-1">
                           <span className="text-xs sm:text-sm font-extrabold text-[#072B57]">
-                            ₹{latestWebinar.price}
+                            {resolveWebinarPricing(latestWebinar).formattedAmount}
                           </span>
                           <span className="text-[10px] text-gray-400 line-through">₹1,999</span>
                         </div>
@@ -527,13 +528,13 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
 
                     {/* Small FREE green badge or PAID CBM orange badge */}
                     <div className="absolute top-3 left-3">
-                      {webinar.type === 'free' ? (
+                      {resolveWebinarPricing(webinar).isFree ? (
                         <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-xs">
                           FREE
                         </span>
                       ) : (
                         <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider bg-orange-50 text-[#FF6B00] border border-orange-200 shadow-xs">
-                          PAID • ₹{webinar.price || 499}
+                          {resolveWebinarPricing(webinar).badgeText}
                         </span>
                       )}
                     </div>
@@ -541,6 +542,7 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
 
                   {/* Card Content */}
                   {(() => {
+                    const cardPricing = resolveWebinarPricing(webinar);
                     const parsed = parseWebinarContent(
                       webinar.description,
                       webinar.whatYouWillExplore,
@@ -600,14 +602,14 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
                           {/* Price & Clear Navy CTA Button */}
                           <div className="flex items-center justify-between gap-3">
                             <div>
-                              {webinar.type === 'free' ? (
+                              {cardPricing.isFree ? (
                                 <span className="text-xs sm:text-sm font-bold text-emerald-600 uppercase tracking-wide">
                                   Free
                                 </span>
                               ) : (
                                 <div className="flex items-baseline gap-1">
                                   <span className="text-sm sm:text-base font-extrabold text-[#072B57]">
-                                    ₹{webinar.price}
+                                    {cardPricing.formattedAmount}
                                   </span>
                                   <span className="text-[11px] text-gray-400 line-through">
                                     ₹1,999
@@ -621,7 +623,7 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
                               onClick={() => handleOpenRegister(webinar)}
                               className="inline-flex items-center justify-center bg-[#072B57] hover:bg-[#FF6B00] text-white text-xs font-semibold px-4 py-2 rounded-md shadow-xs transition-colors cursor-pointer active:scale-98"
                             >
-                              {webinar.type === 'free' ? 'Register Free' : `Book Seat — ₹${webinar.price || 499}`}
+                              {cardPricing.isFree ? 'Register Free' : `Book Seat — ${cardPricing.formattedAmount}`}
                             </button>
                           </div>
                         </div>
