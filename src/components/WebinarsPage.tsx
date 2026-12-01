@@ -5,7 +5,6 @@ import {
   Search,
   X,
   ArrowRight,
-  ChevronRight,
 } from 'lucide-react';
 import { Webinar } from '../types';
 import {
@@ -194,51 +193,14 @@ export const WebinarsPage: React.FC<WebinarsPageProps> = ({
           id="webinars-hero"
           className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center pb-6 border-b border-gray-200"
         >
-          {/* Left Side: Breadcrumb, Compact Heading, Supporting Text */}
+          {/* Left Side: Compact Heading */}
           <div className="lg:col-span-6 flex flex-col justify-center">
-            {/* Breadcrumb */}
-            <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs text-gray-500 mb-2 sm:mb-3">
-              <a
-                href="#home"
-                className="hover:text-[#FF6B00] transition-colors font-medium"
-              >
-                Home
-              </a>
-              <ChevronRight className="w-3.5 h-3.5 text-gray-400 stroke-[1.5]" />
-              <span className="text-[#FF6B00] font-bold">Webinars</span>
-            </nav>
-
             {/* Compact bold heading matching CBM website theme */}
             <h1 className="text-2xl sm:text-3xl lg:text-[34px] font-black text-[#072B57] tracking-tight leading-[1.2]">
               Learn something new.
               <br />
               <span className="text-[#FF6B00]">Take your next step.</span>
             </h1>
-
-            {/* Supporting text */}
-            <p className="mt-2 sm:mt-2.5 text-xs sm:text-sm text-slate-600 leading-relaxed max-w-md">
-              Live sessions on digital marketing, AI tools and career growth.
-            </p>
-
-            {/* Register Now CTA Button */}
-            <div className="mt-3.5 sm:mt-4">
-              <button
-                type="button"
-                id="btn-hero-register-now"
-                onClick={() => {
-                  const targetWebinar = latestWebinar || publicWebinars[0] || webinars[0];
-                  if (targetWebinar) {
-                    handleOpenRegister(targetWebinar);
-                  } else if (onOpenApply) {
-                    onOpenApply('Webinar Inquiries & Alerts');
-                  }
-                }}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 sm:px-5 sm:py-2.5 rounded-lg text-xs sm:text-sm font-bold text-white bg-[#FF6B00] hover:bg-[#e05f00] shadow-xs hover:shadow-md transition-all cursor-pointer active:scale-98"
-              >
-                <span>{latestWebinar ? 'Register Now' : 'Get Masterclass Alerts'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </div>
           </div>
 
           {/* Right Side: Upcoming or Latest Webinar Card */}
