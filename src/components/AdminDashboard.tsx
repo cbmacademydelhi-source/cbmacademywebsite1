@@ -22,6 +22,7 @@ export default function AdminDashboard() {
 
     if (candidate.startsWith('admin/')) {
       const sub = candidate.replace('admin/', '') as any;
+      if (sub === 'blogs') return 'blogs';
       if (sub === 'images') return 'images';
       if (sub === 'certificates') return 'certificates';
       return 'webinars';

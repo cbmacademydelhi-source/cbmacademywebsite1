@@ -140,8 +140,10 @@ export const AdminImages: React.FC<AdminImagesProps> = ({ onRefresh }) => {
         showNotice('success', `${label} restored to its original default image.`);
 
         setPreviewItem((curr) =>
-          curr && curr.slotId === slotId && result.defaultUrl
-            ? { ...curr, url: result.defaultUrl }
+          curr && curr.slotId === slotId
+            ? result.defaultUrl
+              ? { ...curr, url: result.defaultUrl }
+              : null
             : curr
         );
       } else {
@@ -538,30 +540,54 @@ export const AdminImages: React.FC<AdminImagesProps> = ({ onRefresh }) => {
 
                       {/* Live Image Preview */}
                       <div
-                        onClick={() =>
+                        onClick={() => {
+                          if (!currentUrl) {
+                            triggerFilePicker(slot.id);
+                            return;
+                          }
                           setPreviewItem({
                             title: slotHeading,
                             subtitle: slot.sectionLabel,
                             url: currentUrl,
                             slotId: slot.id,
-                          })
-                        }
-                        className="relative aspect-[16/10] bg-slate-100 overflow-hidden group cursor-pointer"
+                          });
+                        }}
+                        className={`relative aspect-[16/10] overflow-hidden group cursor-pointer flex items-center justify-center ${
+                          slot.aspectHint === 'Google Review Screenshot'
+                            ? 'bg-white border-b border-slate-100 p-2'
+                            : 'bg-slate-100'
+                        }`}
                       >
-                        <img
-                          src={currentUrl}
-                          alt={`${slotHeading} — ${slot.sectionLabel}`}
-                          loading="lazy"
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-103"
-                        />
+                        {currentUrl ? (
+                          <img
+                            src={currentUrl}
+                            alt={`${slotHeading} — ${slot.sectionLabel}`}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            className={
+                              slot.aspectHint === 'Google Review Screenshot'
+                                ? 'max-w-full max-h-full w-auto h-auto object-contain'
+                                : 'w-full h-full object-cover transition-transform duration-300 group-hover:scale-103'
+                            }
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center justify-center text-center px-3 text-slate-400">
+                            <Upload className="w-6 h-6 text-slate-300 mb-1.5" />
+                            <span className="text-[11px] font-semibold text-slate-500">
+                              Click to upload screenshot
+                            </span>
+                          </div>
+                        )}
 
                         {/* Hover Preview Overlay */}
-                        <div className="absolute inset-0 bg-[#072B57]/0 group-hover:bg-[#072B57]/35 transition-colors flex items-center justify-center">
-                          <span className="opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/95 text-[#072B57] text-[11px] font-bold shadow-md">
-                            <Eye className="w-3.5 h-3.5 text-[#FF6B00]" />
-                            <span>View Full Preview</span>
-                          </span>
-                        </div>
+                        {currentUrl && (
+                          <div className="absolute inset-0 bg-[#072B57]/0 group-hover:bg-[#072B57]/35 transition-colors flex items-center justify-center">
+                            <span className="opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/95 text-[#072B57] text-[11px] font-bold shadow-md">
+                              <Eye className="w-3.5 h-3.5 text-[#FF6B00]" />
+                              <span>View Full Preview</span>
+                            </span>
+                          </div>
+                        )}
 
                         {/* Aspect Ratio Tag */}
                         <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-[10px] font-semibold backdrop-blur-xs">

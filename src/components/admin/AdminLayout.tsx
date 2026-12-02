@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Video,
+  FileText,
   Image as ImageIcon,
   Award,
   LogOut,
@@ -13,8 +14,11 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import {
+  AdminBlog,
   AdminCertificate,
+  fetchAdminBlogs,
   fetchAdminCertificates,
+  subscribeToBlogChanges,
   getAdminUser,
   logoutAdmin,
   lastAdminApiError,
@@ -22,10 +26,11 @@ import {
 import { useScrollLock } from '../../utils/useScrollLock';
 
 import { AdminWebinars } from './AdminWebinars';
+import { AdminBlogs } from './AdminBlogs';
 import { AdminImages } from './AdminImages';
 import { AdminCertificates } from './AdminCertificates';
 
-export type AdminTab = 'webinars' | 'images' | 'certificates';
+export type AdminTab = 'webinars' | 'blogs' | 'images' | 'certificates';
 
 interface AdminLayoutProps {
   onLogout: () => void;
@@ -46,6 +51,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
   // Prevent background page from scrolling when mobile sidebar drawer is open
   useScrollLock(mobileMenuOpen);
 
+  const [blogs, setBlogs] = useState<AdminBlog[]>([]);
   const [certificates, setCertificates] = useState<AdminCertificate[]>([]);
 
   const [loading, setLoading] = useState<boolean>(false);
@@ -57,9 +63,15 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     setDbError(null);
 
     try {
-      const certsRes = await fetchAdminCertificates();
+      const [certsRes, blogsRes] = await Promise.all([
+        fetchAdminCertificates(),
+        fetchAdminBlogs(),
+      ]);
       if (Array.isArray(certsRes)) {
         setCertificates(certsRes);
+      }
+      if (Array.isArray(blogsRes)) {
+        setBlogs(blogsRes);
       }
 
       if (lastAdminApiError) {
@@ -76,11 +88,23 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
 
   useEffect(() => {
     loadAllData();
+    const unsubscribeBlogs = subscribeToBlogChanges(() => {
+      loadAllData();
+    });
+    return () => {
+      unsubscribeBlogs();
+    };
   }, [loadAllData]);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   // Keep hash synced with tab
   useEffect(() => {
-    window.location.hash = `admin/${activeTab}`;
+    if (window.location.hash !== `#admin/${activeTab}`) {
+      window.location.hash = `admin/${activeTab}`;
+    }
   }, [activeTab]);
 
   const handleLogout = async () => {
@@ -99,6 +123,12 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
       id: 'webinars',
       label: 'Webinars & Sessions',
       icon: Video,
+    },
+    {
+      id: 'blogs',
+      label: 'Blog Management',
+      icon: FileText,
+      badge: blogs.length > 0 ? blogs.length : undefined,
     },
     {
       id: 'images',
@@ -238,6 +268,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
               </span>
               <h2 className="text-base font-bold text-slate-900">
                 {activeTab === 'webinars' && 'Webinars & Masterclasses'}
+                {activeTab === 'blogs' && 'Blog Management'}
                 {activeTab === 'images' && 'Images & Banners'}
                 {activeTab === 'certificates' && 'Certificates Registry'}
               </h2>
@@ -304,6 +335,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
             ) : (
               <>
                 {activeTab === 'webinars' && <AdminWebinars />}
+
+                {activeTab === 'blogs' && (
+                  <AdminBlogs blogs={blogs} onRefresh={loadAllData} />
+                )}
 
                 {activeTab === 'images' && <AdminImages onRefresh={loadAllData} />}
 

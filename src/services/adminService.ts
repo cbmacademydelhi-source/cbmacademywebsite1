@@ -391,66 +391,416 @@ export async function deleteJob(id: string): Promise<boolean> {
 }
 
 // -----------------------------------------------------------------------------
-// BLOGS
+// BLOGS (Persistent Supabase `blogs` table + Backend API fallback + Realtime)
 // -----------------------------------------------------------------------------
-export async function fetchAdminBlogs(): Promise<AdminBlog[]> {
+export const BLOG_UPDATE_EVENT = 'cbm-blogs-updated';
+
+export function isBlogPublishedStatus(status?: string | null): boolean {
+  return status === 'published' || status === 'approved';
+}
+
+export function normalizeBlogSlug(rawSlug: string, fallbackTitle = '', fallbackId = ''): string {
+  const source = (rawSlug || fallbackTitle || fallbackId).trim().toLowerCase();
+  const slug = source
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/(^-|-$)+/g, '');
+  return slug || (fallbackId ? fallbackId.toLowerCase() : `post-${Date.now()}`);
+}
+
+export function isSafeBlogImageUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/assets/')) return true;
   try {
-    const res = await fetchWithTimeout('/api/admin/blogs', {
-      headers: await authHeaders(),
-    }, 3000);
-    const data = await res.json();
-    return data.blogs || [];
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
-    return [];
+    return false;
   }
 }
 
-export async function fetchPublicBlogs(): Promise<AdminBlog[]> {
+function normalizeAdminBlogRow(raw: any): AdminBlog {
+  const id = String(raw?.id || `blog-${Date.now()}`).trim();
+  const title = String(raw?.title || 'Untitled Post').trim();
+  const rawTags = raw?.tags;
+  const tags: string[] = Array.isArray(rawTags)
+    ? rawTags.map((t: unknown) => String(t).trim()).filter(Boolean)
+    : typeof rawTags === 'string'
+    ? rawTags
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+    : [];
+
+  const rawStatus = String(raw?.status || 'draft').toLowerCase();
+  const status: AdminBlog['status'] =
+    rawStatus === 'published' ||
+    rawStatus === 'draft' ||
+    rawStatus === 'approved' ||
+    rawStatus === 'pending' ||
+    rawStatus === 'rejected'
+      ? (rawStatus as AdminBlog['status'])
+      : 'draft';
+
+  return {
+    id,
+    title,
+    slug: normalizeBlogSlug(String(raw?.slug || ''), title, id),
+    excerpt: String(raw?.excerpt || '').trim(),
+    content: String(raw?.content || '').trim(),
+    category: String(raw?.category || 'Digital Marketing').trim() || 'Digital Marketing',
+    tags,
+    author: String(raw?.author || 'CBM Academy Faculty').trim() || 'CBM Academy Faculty',
+    author_role: String(raw?.author_role || 'Digital Marketing Mentor').trim(),
+    read_time: String(raw?.read_time || '5 min read').trim() || '5 min read',
+    image_url: isSafeBlogImageUrl(raw?.image_url) ? raw.image_url.trim() : '',
+    seo_title: raw?.seo_title ? String(raw.seo_title).trim() : null,
+    meta_description: raw?.meta_description ? String(raw.meta_description).trim() : null,
+    status,
+    rejection_reason: raw?.rejection_reason ? String(raw.rejection_reason) : null,
+    published_at: raw?.published_at ? String(raw.published_at) : null,
+    created_at: raw?.created_at ? String(raw.created_at) : undefined,
+    updated_at: raw?.updated_at ? String(raw.updated_at) : undefined,
+  };
+}
+
+function dispatchBlogUpdateEvent() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(BLOG_UPDATE_EVENT));
+  }
+}
+
+export function subscribeToBlogChanges(onChange: () => void): () => void {
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    channel = supabase
+      .channel(`cbm-blogs-sync-${Math.random().toString(36).slice(2, 8)}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'blogs' },
+        () => {
+          onChange();
+        }
+      )
+      .subscribe();
+  } catch {
+    // Non-fatal if Realtime isn't enabled on the table yet
+  }
+
+  return () => {
+    if (channel) {
+      supabase.removeChannel(channel);
+    }
+  };
+}
+
+export async function fetchAdminBlogs(): Promise<AdminBlog[]> {
+  lastAdminApiError = null;
+
+  // 1. Primary: Query Supabase `blogs` table directly (requires authenticated admin session)
   try {
     const { data, error } = await supabase
       .from('blogs')
       .select('*')
-      .eq('status', 'approved')
       .order('created_at', { ascending: false });
 
     if (!error && Array.isArray(data)) {
-      return data as AdminBlog[];
+      return data.map(normalizeAdminBlogRow);
+    }
+
+    if (error && isSupabaseMissingTableError(error)) {
+      lastAdminApiError =
+        "Supabase 'blogs' table is not created yet. Run supabase_blogs_schema.sql in Supabase SQL Editor.";
+      return [];
     }
   } catch {
-    // Fall back to backend API
+    // Fall back to backend API below
   }
 
+  // 2. Secondary fallback: Authenticated Express API proxy
   try {
-    const res = await fetchWithTimeout('/api/public/blogs', { cache: 'no-store' }, 3000);
-    const data = await res.json();
-    return data.blogs || [];
-  } catch {
+    const getFromApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        '/api/admin/blogs',
+        {
+          headers: await authHeaders(forceRefresh),
+          cache: 'no-store',
+        },
+        6000
+      );
+
+    let res = await getFromApi(false);
+    if (res.status === 401) {
+      res = await getFromApi(true);
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && Array.isArray(data?.blogs)) {
+      return data.blogs.map(normalizeAdminBlogRow);
+    }
+    if (isJson && data?.message) {
+      lastAdminApiError = data.message;
+    }
+    return [];
+  } catch (err: any) {
+    lastAdminApiError = err?.message || 'Error loading blogs from Supabase.';
     return [];
   }
 }
 
-export async function saveBlog(blog: Partial<AdminBlog>): Promise<AdminBlog | null> {
+export async function fetchPublicBlogsWithMeta(): Promise<{
+  blogs: AdminBlog[];
+  connected: boolean;
+}> {
+  // 1. Primary: Query Supabase `blogs` table directly for published/approved articles only
   try {
-    const res = await fetch('/api/admin/blogs', {
-      method: 'POST',
-      headers: await authHeaders(),
-      body: JSON.stringify(blog),
-    });
-    const data = await res.json();
-    return data.blog || null;
+    const { data, error } = await supabase
+      .from('blogs')
+      .select('*')
+      .in('status', ['published', 'approved'])
+      .order('published_at', { ascending: false, nullsFirst: false });
+
+    if (!error && Array.isArray(data)) {
+      return {
+        blogs: data.map(normalizeAdminBlogRow),
+        connected: true,
+      };
+    }
   } catch {
+    // Fall back to backend API below
+  }
+
+  // 2. Secondary fallback: Backend public endpoint
+  try {
+    const res = await fetchWithTimeout('/api/public/blogs', { cache: 'no-store' }, 5000);
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && Array.isArray(data?.blogs)) {
+      return {
+        blogs: data.blogs
+          .map(normalizeAdminBlogRow)
+          .filter((b: AdminBlog) => isBlogPublishedStatus(b.status)),
+        connected: true,
+      };
+    }
+  } catch {
+    // Connection unavailable
+  }
+
+  return { blogs: [], connected: false };
+}
+
+export async function fetchPublicBlogs(): Promise<AdminBlog[]> {
+  const { blogs } = await fetchPublicBlogsWithMeta();
+  return blogs;
+}
+
+export async function saveBlog(blog: Partial<AdminBlog>): Promise<AdminBlog | null> {
+  lastAdminApiError = null;
+  const now = new Date().toISOString();
+  const id =
+    String(blog.id || '').trim() ||
+    `blog-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+
+  const rawStatus = String(blog.status || 'draft').toLowerCase();
+  const normalizedStatus: AdminBlog['status'] =
+    rawStatus === 'published' ||
+    rawStatus === 'draft' ||
+    rawStatus === 'approved' ||
+    rawStatus === 'pending' ||
+    rawStatus === 'rejected'
+      ? (rawStatus as AdminBlog['status'])
+      : 'draft';
+
+  const isPublished = isBlogPublishedStatus(normalizedStatus);
+  const cleanTags = Array.isArray(blog.tags)
+    ? blog.tags.map((t) => String(t).trim()).filter(Boolean)
+    : [];
+
+  const title = String(blog.title || 'Untitled Post').trim() || 'Untitled Post';
+  const slug = normalizeBlogSlug(String(blog.slug || ''), title, id);
+  const safeImageUrl = isSafeBlogImageUrl(blog.image_url) ? blog.image_url.trim() : '';
+
+  const record: AdminBlog = {
+    id,
+    title,
+    slug,
+    excerpt: String(blog.excerpt || '').trim(),
+    content: String(blog.content || '').trim(),
+    category: String(blog.category || 'Digital Marketing').trim() || 'Digital Marketing',
+    tags: cleanTags,
+    author: String(blog.author || 'CBM Academy Faculty').trim() || 'CBM Academy Faculty',
+    author_role: String(blog.author_role || 'Digital Marketing Mentor').trim(),
+    read_time: String(blog.read_time || '5 min read').trim() || '5 min read',
+    image_url: safeImageUrl,
+    seo_title: blog.seo_title ? String(blog.seo_title).trim() : null,
+    meta_description: blog.meta_description ? String(blog.meta_description).trim() : null,
+    status: normalizedStatus,
+    rejection_reason: blog.rejection_reason || null,
+    published_at: isPublished ? blog.published_at || now : blog.published_at || null,
+    created_at: blog.created_at || now,
+    updated_at: now,
+  };
+
+  // 1. Primary: Upsert directly into Supabase `blogs` table
+  let supaError: any = null;
+  try {
+    let { data, error } = await supabase
+      .from('blogs')
+      .upsert([record], { onConflict: 'id' })
+      .select()
+      .maybeSingle();
+
+    // Compatibility fallback if an older blogs table lacks optional SEO/tags columns
+    if (
+      error &&
+      (error.code === 'PGRST204' ||
+        error.code === '42703' ||
+        /column/i.test(error.message || ''))
+    ) {
+      const legacyPayload = {
+        id: record.id,
+        title: record.title,
+        slug: record.slug,
+        excerpt: record.excerpt,
+        content: record.content,
+        category: record.category,
+        author: record.author,
+        read_time: record.read_time,
+        image_url: record.image_url,
+        status: isPublished ? 'approved' : 'pending',
+        published_at: record.published_at,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+      };
+      const retry = await supabase
+        .from('blogs')
+        .upsert([legacyPayload], { onConflict: 'id' })
+        .select()
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
+
+    if (!error) {
+      dispatchBlogUpdateEvent();
+      return normalizeAdminBlogRow(data ? { ...record, ...data } : record);
+    }
+
+    supaError = error;
+    if (isSupabaseMissingTableError(error)) {
+      lastAdminApiError =
+        "Supabase 'blogs' table is not created yet. Run supabase_blogs_schema.sql in Supabase SQL Editor.";
+      return null;
+    }
+    if (error.code === '23505' || /duplicate key|unique/i.test(error.message || '')) {
+      lastAdminApiError = `URL slug "${record.slug}" is already in use by another blog post. Please choose a unique slug.`;
+      return null;
+    }
+  } catch (err) {
+    supaError = err;
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const postToApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        '/api/admin/blogs',
+        {
+          method: 'POST',
+          headers: await authHeaders(forceRefresh),
+          body: JSON.stringify(record),
+        },
+        10000
+      );
+
+    let res = await postToApi(false);
+    if (res.status === 401) {
+      res = await postToApi(true);
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && data?.blog) {
+      dispatchBlogUpdateEvent();
+      return normalizeAdminBlogRow(data.blog);
+    }
+
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to save blog post to Supabase.';
+    return null;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to save blog post to Supabase.';
     return null;
   }
 }
 
 export async function deleteBlog(id: string): Promise<boolean> {
+  lastAdminApiError = null;
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return false;
+
+  // 1. Primary: Delete directly from Supabase `blogs` table
+  let supaError: any = null;
   try {
-    const res = await fetch(`/api/admin/blogs/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: await authHeaders(),
-    });
-    return res.ok;
-  } catch {
+    const { error } = await supabase.from('blogs').delete().eq('id', cleanId);
+    if (!error) {
+      dispatchBlogUpdateEvent();
+      return true;
+    }
+    supaError = error;
+    if (isSupabaseMissingTableError(error)) {
+      lastAdminApiError =
+        "Supabase 'blogs' table is not created yet. Run supabase_blogs_schema.sql in Supabase SQL Editor.";
+      return false;
+    }
+  } catch (err) {
+    supaError = err;
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const delFromApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        `/api/admin/blogs/${encodeURIComponent(cleanId)}`,
+        {
+          method: 'DELETE',
+          headers: await authHeaders(forceRefresh),
+        },
+        8000
+      );
+
+    let res = await delFromApi(false);
+    if (res.status === 401) {
+      res = await delFromApi(true);
+    }
+
+    if (res.ok) {
+      dispatchBlogUpdateEvent();
+      return true;
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to delete blog post from Supabase.';
+    return false;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to delete blog post from Supabase.';
     return false;
   }
 }
@@ -1401,6 +1751,180 @@ export async function uploadWebinarImageFile(
     return {
       success: false,
       message: err?.message || 'Network error while uploading webinar image.',
+    };
+  }
+}
+
+export interface BlogImageUploadResult {
+  success: boolean;
+  url?: string;
+  updatedAt?: string;
+  message?: string;
+}
+
+async function uploadBlogImageViaSupabase(
+  file: File,
+  detected: { ext: string; mime: string }
+): Promise<BlogImageUploadResult> {
+  try {
+    const randomBytes = new Uint8Array(6);
+    crypto.getRandomValues(randomBytes);
+    const token = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    const storagePath = `blogs/blog_${Date.now()}_${token}.${detected.ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from(SITE_MEDIA_BUCKET)
+      .upload(storagePath, file, {
+        contentType: detected.mime,
+        cacheControl: '31536000',
+        upsert: true,
+      });
+
+    if (uploadError) {
+      const msg = uploadError.message || 'Supabase Storage upload failed.';
+      if (/bucket not found/i.test(msg)) {
+        return {
+          success: false,
+          message:
+            "Supabase Storage bucket 'site-media' is not created yet. Run supabase_global_sync_schema.sql in your Supabase SQL Editor to enable cloud image uploads.",
+        };
+      }
+      if (/row-level security|unauthorized|permission|not allowed/i.test(msg)) {
+        return {
+          success: false,
+          message:
+            'Supabase Storage blocked the upload due to permissions. Sign in with your Supabase Admin account and ensure storage policies are applied.',
+        };
+      }
+      return {
+        success: false,
+        message: `Storage upload failed: ${msg}`,
+      };
+    }
+
+    const { data: pubData } = supabase.storage
+      .from(SITE_MEDIA_BUCKET)
+      .getPublicUrl(storagePath);
+
+    const publicUrl = pubData?.publicUrl;
+    if (!publicUrl) {
+      return {
+        success: false,
+        message: 'Image uploaded but public URL could not be generated.',
+      };
+    }
+
+    return {
+      success: true,
+      url: publicUrl,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'Image upload failed while connecting to Supabase Storage.',
+    };
+  }
+}
+
+export async function uploadBlogImageFile(file: File): Promise<BlogImageUploadResult> {
+  try {
+    const allowedMimes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'];
+    if (file.type && !allowedMimes.includes(file.type.toLowerCase())) {
+      return {
+        success: false,
+        message: 'Only PNG, JPG, WebP, or GIF images are allowed.',
+      };
+    }
+
+    const MAX_BYTES = 10 * 1024 * 1024;
+    if (file.size > MAX_BYTES) {
+      return {
+        success: false,
+        message: 'Image size must be 10 MB or smaller.',
+      };
+    }
+
+    const detected = await detectClientImageFormat(file);
+    if (!detected) {
+      return {
+        success: false,
+        message: 'Unsupported file format. Only valid PNG, JPG, WebP, or GIF images are allowed.',
+      };
+    }
+
+    // 1. Primary: Direct cloud upload to Supabase Storage `site-media/blogs/`
+    const directResult = await uploadBlogImageViaSupabase(file, detected);
+    if (directResult.success && directResult.url) {
+      return directResult;
+    }
+
+    // 2. Fallback: Authenticated Backend Express API
+    try {
+      const imageData = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            resolve(reader.result);
+          } else {
+            reject(new Error('Failed to read image file.'));
+          }
+        };
+        reader.onerror = () => reject(new Error('Failed to read image file.'));
+        reader.readAsDataURL(file);
+      });
+
+      const postToApi = async (forceRefresh: boolean) =>
+        fetchWithTimeout(
+          '/api/admin/blogs/upload-image',
+          {
+            method: 'POST',
+            headers: await authHeaders(forceRefresh),
+            body: JSON.stringify({ imageData }),
+          },
+          30000
+        );
+
+      let res = await postToApi(false);
+      if (res.status === 401) {
+        res = await postToApi(true);
+      }
+
+      const { isJson, data } = await safeParseJsonResponse(res);
+      if (isJson && res.ok && data?.success && data?.url) {
+        return {
+          success: true,
+          url: data.url,
+          updatedAt: data.updatedAt,
+        };
+      }
+
+      if (isJson && res.status === 401) {
+        notifyAdminSessionExpired();
+        return {
+          success: false,
+          message: data?.message || 'Admin session expired. Please sign in again.',
+        };
+      }
+
+      if (isJson && data?.message) {
+        return {
+          success: false,
+          message: data.message,
+        };
+      }
+    } catch {
+      // Return direct Supabase error below
+    }
+
+    return {
+      success: false,
+      message: directResult.message || 'Blog image upload failed.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'Network error while uploading blog image.',
     };
   }
 }

@@ -6,6 +6,7 @@ import { WhyChooseCBM } from './components/WhyChooseCBM';
 import { HowWeTeachSection } from './components/HowWeTeachSection';
 import { CourseSection } from './components/CourseSection';
 import { Testimonials } from './components/Testimonials';
+import { StudentVideoReviews } from './components/StudentVideoReviews';
 import { JobBoard } from './components/JobBoard';
 import { CertificateVerification } from './components/CertificateVerification';
 import { BlogSection } from './components/BlogSection';
@@ -352,6 +353,8 @@ export default function App() {
         <HowWeTeachSection />
 
         <Testimonials />
+
+        <StudentVideoReviews />
 
         <Contact />
       </div>

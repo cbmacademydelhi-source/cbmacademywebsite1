@@ -592,6 +592,18 @@ export async function saveAdminBlog(
     ? blog.tags.map((t) => String(t).trim()).filter(Boolean)
     : [];
 
+  const rawImageUrl = String(blog.image_url || '').trim();
+  const isSafeServerImageUrl = (u: string) => {
+    if (!u) return false;
+    if (u.startsWith('/assets/')) return true;
+    try {
+      const parsed = new URL(u);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  };
+
   const record: AdminBlog = {
     id,
     title: String(blog.title || 'Untitled Post').trim(),
@@ -603,9 +615,7 @@ export async function saveAdminBlog(
     author: String(blog.author || 'CBM Academy Faculty').trim() || 'CBM Academy Faculty',
     author_role: String(blog.author_role || 'Digital Marketing Mentor').trim(),
     read_time: String(blog.read_time || '5 min read').trim() || '5 min read',
-    image_url:
-      String(blog.image_url || '').trim() ||
-      'https://images.unsplash.com/photo-1460925895917-afdab827c52f?auto=format&fit=crop&w=1200&q=80',
+    image_url: isSafeServerImageUrl(rawImageUrl) ? rawImageUrl : '',
     seo_title: blog.seo_title ? String(blog.seo_title).trim() : null,
     meta_description: blog.meta_description ? String(blog.meta_description).trim() : null,
     status: normalizedStatus,
