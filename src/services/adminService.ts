@@ -10,6 +10,7 @@ import type {
   AdminJob,
   AdminBlog,
   AdminCertificate,
+  AdminTestimonial,
   AdminApplication,
   AdminEnquiry,
   AdminImage,
@@ -20,6 +21,7 @@ export type {
   AdminJob,
   AdminBlog,
   AdminCertificate,
+  AdminTestimonial,
   AdminApplication,
   AdminEnquiry,
   AdminImage,
@@ -1928,5 +1930,779 @@ export async function uploadBlogImageFile(file: File): Promise<BlogImageUploadRe
     };
   }
 }
+
+// -----------------------------------------------------------------------------
+// STUDENT VIDEO TESTIMONIALS (Persistent Supabase `testimonials` + Realtime)
+// -----------------------------------------------------------------------------
+export const TESTIMONIALS_UPDATE_EVENT = 'cbm-testimonials-updated';
+export const TESTIMONIALS_STORAGE_SYNC_KEY = 'cbm_testimonials_updated_at';
+
+async function hasActiveSupabaseSession(): Promise<boolean> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    return Boolean(data?.session?.access_token);
+  } catch {
+    return false;
+  }
+}
+
+const CLIENT_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function generateClientUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const CLIENT_IMAGEKIT_VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|m3u8|ogg|ogv)$/i;
+const CLIENT_MAX_URL_LENGTH = 2048;
+
+export function isValidImageKitVideoUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > CLIENT_MAX_URL_LENGTH) return false;
+  if (/(?:^|\/)\.\.?(?:\/|$)|%2e%2e/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    const isImageKitHost =
+      host === 'ik.imagekit.io' ||
+      (host.endsWith('.imagekit.io') && host.length > '.imagekit.io'.length);
+    if (!isImageKitHost) return false;
+
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.some((seg) => seg === '.' || seg === '..')) return false;
+    if (host === 'ik.imagekit.io' && segments.length < 2) return false;
+    if (segments.length < 1) return false;
+
+    const lastSegment = decodeURIComponent(segments[segments.length - 1]);
+    return CLIENT_IMAGEKIT_VIDEO_EXT_REGEX.test(lastSegment);
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeTestimonialThumbnailUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > CLIENT_MAX_URL_LENGTH) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '0.0.0.0' ||
+      host === '169.254.169.254' ||
+      host.endsWith('.local') ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return parsed.pathname.length > 1;
+  } catch {
+    return false;
+  }
+}
+
+export function buildImageKitAutoThumbnailUrl(videoUrl: string): string {
+  if (!isValidImageKitVideoUrl(videoUrl)) return '';
+  try {
+    const parsed = new URL(videoUrl.trim());
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    if (cleanPath.endsWith('/ik-thumbnail.jpg')) {
+      return `${parsed.origin}${cleanPath}`;
+    }
+    return `${parsed.origin}${cleanPath}/ik-thumbnail.jpg`;
+  } catch {
+    return '';
+  }
+}
+
+function isMissingClientTestimonialColError(error: any, col: string): boolean {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '');
+  return code === '42703' || code === 'PGRST204' || new RegExp(`\\b${col}\\b`, 'i').test(msg);
+}
+
+function normalizeClientTestimonialRow(raw: any): AdminTestimonial {
+  const isActive =
+    typeof raw?.is_active === 'boolean'
+      ? raw.is_active
+      : typeof raw?.is_published === 'boolean'
+      ? raw.is_published
+      : true;
+
+  const rawOrder = Number(raw?.display_order);
+  const displayOrder = Number.isFinite(rawOrder) && rawOrder >= 0 ? Math.floor(rawOrder) : 1;
+
+  return {
+    id: String(raw?.id || '').trim(),
+    student_name: String(raw?.student_name || '').trim(),
+    designation: String(raw?.designation || 'Student').trim() || 'Student',
+    video_url: String(raw?.video_url || '').trim(),
+    thumbnail_url: raw?.thumbnail_url ? String(raw.thumbnail_url).trim() : null,
+    display_order: displayOrder,
+    is_active: isActive,
+    created_at: raw?.created_at ? String(raw.created_at) : undefined,
+    updated_at: raw?.updated_at ? String(raw.updated_at) : undefined,
+  };
+}
+
+function dispatchTestimonialUpdateEvent() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(TESTIMONIALS_UPDATE_EVENT));
+    try {
+      window.localStorage.setItem(TESTIMONIALS_STORAGE_SYNC_KEY, String(Date.now()));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  }
+}
+
+export function subscribeToTestimonialChanges(onChange: () => void): () => void {
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    channel = supabase
+      .channel(`cbm-testimonials-sync-${Math.random().toString(36).slice(2, 8)}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'testimonials' },
+        () => {
+          onChange();
+        }
+      )
+      .subscribe();
+  } catch {
+    // Non-fatal if Realtime isn't enabled on the table yet
+  }
+
+  return () => {
+    if (channel) {
+      supabase.removeChannel(channel);
+    }
+  };
+}
+
+export async function fetchAdminTestimonials(): Promise<AdminTestimonial[]> {
+  lastAdminApiError = null;
+
+  // 1. Primary: Query Supabase `testimonials` table directly ONLY when authenticated with Supabase Auth
+  // (avoids anon RLS silently hiding inactive rows when signed in via Express password session).
+  if (await hasActiveSupabaseSession()) {
+    try {
+      const { data, error } = await supabase
+        .from('testimonials')
+        .select('*')
+        .order('display_order', { ascending: true })
+        .order('created_at', { ascending: false });
+
+      if (!error && Array.isArray(data)) {
+        return data.map(normalizeClientTestimonialRow);
+      }
+
+      if (error && isSupabaseMissingTableError(error)) {
+        lastAdminApiError =
+          "Supabase 'testimonials' table is not created yet. Run supabase_testimonials_schema.sql in Supabase SQL Editor.";
+        return [];
+      }
+    } catch {
+      // Fall back to authenticated Express API below
+    }
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const getFromApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        '/api/admin/testimonials',
+        {
+          headers: await authHeaders(forceRefresh),
+          cache: 'no-store',
+        },
+        6000
+      );
+
+    let res = await getFromApi(false);
+    if (res.status === 401) {
+      res = await getFromApi(true);
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && Array.isArray(data?.testimonials)) {
+      return data.testimonials.map(normalizeClientTestimonialRow);
+    }
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+    if (isJson && data?.message) {
+      lastAdminApiError = data.message;
+    }
+    return [];
+  } catch (err: any) {
+    lastAdminApiError = err?.message || 'Error loading testimonials from Supabase.';
+    return [];
+  }
+}
+
+export async function fetchPublicTestimonialsWithMeta(): Promise<{
+  testimonials: AdminTestimonial[];
+  connected: boolean;
+}> {
+  // 1. Primary: Query Supabase `testimonials` table directly for active testimonials only
+  try {
+    const queryByCol = async (col: 'is_active' | 'is_published') =>
+      supabase
+        .from('testimonials')
+        .select('*')
+        .eq(col, true)
+        .order('display_order', { ascending: true })
+        .order('created_at', { ascending: false });
+
+    let { data, error } = await queryByCol('is_active');
+    if (error && isMissingClientTestimonialColError(error, 'is_active')) {
+      const retry = await queryByCol('is_published');
+      data = retry.data;
+      error = retry.error;
+    }
+
+    if (!error && Array.isArray(data)) {
+      return {
+        testimonials: data
+          .map(normalizeClientTestimonialRow)
+          .filter((item) => item.is_active && isValidImageKitVideoUrl(item.video_url)),
+        connected: true,
+      };
+    }
+  } catch {
+    // Fall back to backend public API below
+  }
+
+  // 2. Secondary fallback: Public Express endpoint
+  try {
+    const res = await fetchWithTimeout('/api/public/testimonials', { cache: 'no-store' }, 5000);
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && Array.isArray(data?.testimonials)) {
+      return {
+        testimonials: data.testimonials
+          .map(normalizeClientTestimonialRow)
+          .filter((item: AdminTestimonial) => item.is_active && isValidImageKitVideoUrl(item.video_url)),
+        connected: true,
+      };
+    }
+  } catch {
+    // Connection unavailable
+  }
+
+  return { testimonials: [], connected: false };
+}
+
+export async function saveTestimonial(
+  testimonial: Partial<AdminTestimonial>
+): Promise<AdminTestimonial | null> {
+  lastAdminApiError = null;
+
+  const studentName = String(testimonial.student_name || '').trim();
+  if (!studentName) {
+    lastAdminApiError = 'Student Name is required.';
+    return null;
+  }
+
+  const videoUrl = String(testimonial.video_url || '').trim();
+  if (!isValidImageKitVideoUrl(videoUrl)) {
+    lastAdminApiError =
+      'Please enter a valid ImageKit HTTPS video URL (e.g. https://ik.imagekit.io/your_id/video.mp4).';
+    return null;
+  }
+
+  const rawThumb = String(testimonial.thumbnail_url || '').trim();
+  if (rawThumb && !isSafeTestimonialThumbnailUrl(rawThumb)) {
+    lastAdminApiError = 'Thumbnail URL must be a valid HTTPS image URL.';
+    return null;
+  }
+
+  const designation = String(testimonial.designation || 'Student').trim() || 'Student';
+  const parsedOrder = Number(testimonial.display_order);
+  const displayOrder =
+    Number.isFinite(parsedOrder) && parsedOrder >= 0 ? Math.floor(parsedOrder) : 1;
+  const isActive = typeof testimonial.is_active === 'boolean' ? testimonial.is_active : true;
+
+  const incomingId = String(testimonial.id || '').trim();
+  const isEditing = Boolean(incomingId && CLIENT_UUID_REGEX.test(incomingId));
+  const id = isEditing ? incomingId : generateClientUuid();
+  const now = new Date().toISOString();
+
+  const canonicalRecord: AdminTestimonial = {
+    id,
+    student_name: studentName,
+    designation,
+    video_url: videoUrl,
+    thumbnail_url: rawThumb || null,
+    display_order: displayOrder,
+    is_active: isActive,
+    created_at: testimonial.created_at || now,
+    updated_at: now,
+  };
+
+  // 1. Primary: Upsert directly into Supabase `testimonials` table when authenticated with Supabase Auth
+  let supaError: any = null;
+  if (await hasActiveSupabaseSession()) {
+    try {
+      const buildPayload = (activeCol: 'is_active' | 'is_published') => {
+        const base: Record<string, any> = {
+          id,
+          student_name: studentName,
+          designation,
+          video_url: videoUrl,
+          thumbnail_url: rawThumb || null,
+          display_order: displayOrder,
+          updated_at: now,
+        };
+        base[activeCol] = isActive;
+        if (!isEditing) {
+          base.created_at = canonicalRecord.created_at;
+        }
+        return base;
+      };
+
+      const runUpsert = async (activeCol: 'is_active' | 'is_published') =>
+        supabase
+          .from('testimonials')
+          .upsert([buildPayload(activeCol)], { onConflict: 'id' })
+          .select()
+          .maybeSingle();
+
+      let { data, error } = await runUpsert('is_active');
+      if (error && isMissingClientTestimonialColError(error, 'is_active')) {
+        const retry = await runUpsert('is_published');
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && data) {
+        dispatchTestimonialUpdateEvent();
+        return normalizeClientTestimonialRow({ ...canonicalRecord, ...data });
+      }
+
+      supaError = error;
+      if (error && isSupabaseMissingTableError(error)) {
+        lastAdminApiError =
+          "Supabase 'testimonials' table is not created yet. Run supabase_testimonials_schema.sql in Supabase SQL Editor.";
+        return null;
+      }
+    } catch (err) {
+      supaError = err;
+    }
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const postToApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        '/api/admin/testimonials',
+        {
+          method: 'POST',
+          headers: await authHeaders(forceRefresh),
+          body: JSON.stringify(canonicalRecord),
+        },
+        10000
+      );
+
+    let res = await postToApi(false);
+    if (res.status === 401) {
+      res = await postToApi(true);
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && data?.testimonial) {
+      dispatchTestimonialUpdateEvent();
+      return normalizeClientTestimonialRow(data.testimonial);
+    }
+
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to save testimonial to Supabase.';
+    return null;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to save testimonial to Supabase.';
+    return null;
+  }
+}
+
+export async function reorderTestimonials(orderedIds: string[]): Promise<boolean> {
+  lastAdminApiError = null;
+  if (!Array.isArray(orderedIds) || orderedIds.length === 0) return false;
+
+  const cleanIds = orderedIds.map((raw) => String(raw || '').trim());
+  if (cleanIds.some((id) => !CLIENT_UUID_REGEX.test(id))) {
+    lastAdminApiError = 'Invalid testimonial identifier in reorder list.';
+    return false;
+  }
+  if (new Set(cleanIds).size !== cleanIds.length) {
+    lastAdminApiError = 'Duplicate testimonial IDs are not allowed when reordering.';
+    return false;
+  }
+
+  const now = new Date().toISOString();
+
+  // 1. Primary: Update display_order directly in Supabase when authenticated with Supabase Auth
+  let supaError: any = null;
+  if (await hasActiveSupabaseSession()) {
+    try {
+      let allOk = true;
+      for (let i = 0; i < cleanIds.length; i++) {
+        const { data, error } = await supabase
+          .from('testimonials')
+          .update({ display_order: i + 1, updated_at: now })
+          .eq('id', cleanIds[i])
+          .select('id');
+        if (error || !Array.isArray(data) || data.length === 0) {
+          supaError = error || new Error('Testimonial reorder blocked or record not found.');
+          allOk = false;
+          break;
+        }
+      }
+      if (allOk) {
+        dispatchTestimonialUpdateEvent();
+        return true;
+      }
+    } catch (err) {
+      supaError = err;
+    }
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const patchApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        '/api/admin/testimonials/reorder',
+        {
+          method: 'PATCH',
+          headers: await authHeaders(forceRefresh),
+          body: JSON.stringify({ orderedIds: cleanIds }),
+        },
+        10000
+      );
+
+    let res = await patchApi(false);
+    if (res.status === 401) {
+      res = await patchApi(true);
+    }
+
+    if (res.ok) {
+      dispatchTestimonialUpdateEvent();
+      return true;
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to reorder testimonials in Supabase.';
+    return false;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to reorder testimonials in Supabase.';
+    return false;
+  }
+}
+
+export async function deleteTestimonial(id: string): Promise<boolean> {
+  lastAdminApiError = null;
+  const cleanId = String(id || '').trim();
+  if (!CLIENT_UUID_REGEX.test(cleanId)) {
+    lastAdminApiError = 'Invalid testimonial identifier.';
+    return false;
+  }
+
+  // 1. Primary: Delete directly from Supabase `testimonials` table when authenticated with Supabase Auth
+  let supaError: any = null;
+  if (await hasActiveSupabaseSession()) {
+    try {
+      const { data, error } = await supabase
+        .from('testimonials')
+        .delete()
+        .eq('id', cleanId)
+        .select('id');
+      if (!error && Array.isArray(data) && data.length > 0) {
+        dispatchTestimonialUpdateEvent();
+        return true;
+      }
+      supaError = error || new Error('Testimonial delete blocked or record not found.');
+      if (error && isSupabaseMissingTableError(error)) {
+        lastAdminApiError =
+          "Supabase 'testimonials' table is not created yet. Run supabase_testimonials_schema.sql in Supabase SQL Editor.";
+        return false;
+      }
+    } catch (err) {
+      supaError = err;
+    }
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const delFromApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        `/api/admin/testimonials/${encodeURIComponent(cleanId)}`,
+        {
+          method: 'DELETE',
+          headers: await authHeaders(forceRefresh),
+        },
+        8000
+      );
+
+    let res = await delFromApi(false);
+    if (res.status === 401) {
+      res = await delFromApi(true);
+    }
+
+    if (res.ok) {
+      dispatchTestimonialUpdateEvent();
+      return true;
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to delete testimonial from Supabase.';
+    return false;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to delete testimonial from Supabase.';
+    return false;
+  }
+}
+
+export async function updateTestimonial(
+  id: string,
+  updates: Partial<AdminTestimonial>
+): Promise<AdminTestimonial | null> {
+  lastAdminApiError = null;
+  const cleanId = String(id || '').trim();
+  if (!CLIENT_UUID_REGEX.test(cleanId)) {
+    lastAdminApiError = 'Invalid testimonial identifier.';
+    return null;
+  }
+
+  if (updates.video_url !== undefined && !isValidImageKitVideoUrl(updates.video_url)) {
+    lastAdminApiError =
+      'Please enter a valid ImageKit HTTPS video URL ending in a supported video format (.mp4, .webm, .mov, .m4v, .m3u8, .ogg, .ogv).';
+    return null;
+  }
+
+  if (
+    updates.thumbnail_url !== undefined &&
+    String(updates.thumbnail_url || '').trim() &&
+    !isSafeTestimonialThumbnailUrl(updates.thumbnail_url)
+  ) {
+    lastAdminApiError = 'Thumbnail URL must be a valid public HTTPS image URL.';
+    return null;
+  }
+
+  const now = new Date().toISOString();
+  const payloadBase: Record<string, any> = { updated_at: now };
+  if (updates.student_name !== undefined) payloadBase.student_name = String(updates.student_name).trim();
+  if (updates.designation !== undefined) payloadBase.designation = String(updates.designation).trim();
+  if (updates.video_url !== undefined) payloadBase.video_url = String(updates.video_url).trim();
+  if (updates.thumbnail_url !== undefined) {
+    const cleanThumb = String(updates.thumbnail_url || '').trim();
+    payloadBase.thumbnail_url = cleanThumb || null;
+  }
+  if (updates.display_order !== undefined) {
+    const parsed = Number(updates.display_order);
+    if (Number.isFinite(parsed) && parsed >= 0) payloadBase.display_order = Math.floor(parsed);
+  }
+
+  const hasActive = typeof updates.is_active === 'boolean';
+
+  // 1. Primary: Update directly in Supabase `testimonials` table when authenticated with Supabase Auth
+  let supaError: any = null;
+  if (await hasActiveSupabaseSession()) {
+    try {
+      const runUpdate = async (activeCol: 'is_active' | 'is_published') => {
+        const payload = { ...payloadBase };
+        if (hasActive) payload[activeCol] = updates.is_active;
+        return supabase
+          .from('testimonials')
+          .update(payload)
+          .eq('id', cleanId)
+          .select()
+          .maybeSingle();
+      };
+
+      let { data, error } = await runUpdate('is_active');
+      if (hasActive && error && isMissingClientTestimonialColError(error, 'is_active')) {
+        const retry = await runUpdate('is_published');
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && data) {
+        dispatchTestimonialUpdateEvent();
+        return normalizeClientTestimonialRow(data);
+      }
+
+      supaError = error;
+      if (error && isSupabaseMissingTableError(error)) {
+        lastAdminApiError =
+          "Supabase 'testimonials' table is not created yet. Run supabase_testimonials_schema.sql in Supabase SQL Editor.";
+        return null;
+      }
+    } catch (err) {
+      supaError = err;
+    }
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const putToApi = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        `/api/admin/testimonials/${encodeURIComponent(cleanId)}`,
+        {
+          method: 'PUT',
+          headers: await authHeaders(forceRefresh),
+          body: JSON.stringify(updates),
+        },
+        10000
+      );
+
+    let res = await putToApi(false);
+    if (res.status === 401) {
+      res = await putToApi(true);
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && data?.testimonial) {
+      dispatchTestimonialUpdateEvent();
+      return normalizeClientTestimonialRow(data.testimonial);
+    }
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to update testimonial in Supabase.';
+    return null;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to update testimonial in Supabase.';
+    return null;
+  }
+}
+
+export async function toggleTestimonialStatus(
+  id: string,
+  isActive: boolean
+): Promise<AdminTestimonial | null> {
+  lastAdminApiError = null;
+  const cleanId = String(id || '').trim();
+  if (!CLIENT_UUID_REGEX.test(cleanId)) {
+    lastAdminApiError = 'Invalid testimonial identifier.';
+    return null;
+  }
+
+  // 1. Primary: Direct Supabase update when authenticated with Supabase Auth
+  let supaError: any = null;
+  if (await hasActiveSupabaseSession()) {
+    try {
+      const now = new Date().toISOString();
+      const runToggle = async (activeCol: 'is_active' | 'is_published') =>
+        supabase
+          .from('testimonials')
+          .update({ [activeCol]: isActive, updated_at: now })
+          .eq('id', cleanId)
+          .select()
+          .maybeSingle();
+
+      let { data, error } = await runToggle('is_active');
+      if (error && isMissingClientTestimonialColError(error, 'is_active')) {
+        const retry = await runToggle('is_published');
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && data) {
+        dispatchTestimonialUpdateEvent();
+        return normalizeClientTestimonialRow(data);
+      }
+      supaError = error;
+      if (error && isSupabaseMissingTableError(error)) {
+        lastAdminApiError =
+          "Supabase 'testimonials' table is not created yet. Run supabase_testimonials_schema.sql in Supabase SQL Editor.";
+        return null;
+      }
+    } catch (err) {
+      supaError = err;
+    }
+  }
+
+  // 2. Secondary fallback: Authenticated Express API
+  try {
+    const patchStatus = async (forceRefresh: boolean) =>
+      fetchWithTimeout(
+        `/api/admin/testimonials/${encodeURIComponent(cleanId)}/status`,
+        {
+          method: 'PATCH',
+          headers: await authHeaders(forceRefresh),
+          body: JSON.stringify({ is_active: isActive }),
+        },
+        8000
+      );
+
+    let res = await patchStatus(false);
+    if (res.status === 401) {
+      res = await patchStatus(true);
+    }
+
+    const { isJson, data } = await safeParseJsonResponse(res);
+    if (isJson && res.ok && data?.testimonial) {
+      dispatchTestimonialUpdateEvent();
+      return normalizeClientTestimonialRow(data.testimonial);
+    }
+    if (isJson && res.status === 401) {
+      notifyAdminSessionExpired();
+    }
+    lastAdminApiError =
+      (isJson && data?.message) ||
+      supaError?.message ||
+      'Failed to update testimonial status in Supabase.';
+    return null;
+  } catch (err: any) {
+    lastAdminApiError =
+      supaError?.message || err?.message || 'Failed to update testimonial status in Supabase.';
+    return null;
+  }
+}
+
+
 
 

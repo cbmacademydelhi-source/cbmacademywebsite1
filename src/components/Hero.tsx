@@ -296,29 +296,7 @@ export const Hero: React.FC<HeroProps> = ({
                 className="font-['Plus_Jakarta_Sans',sans-serif] text-3xl sm:text-4xl lg:text-[44px] xl:text-[48px] tracking-tight leading-[1.2] sm:leading-[1.16]"
               >
                 <span className="text-[#072B57] font-extrabold sm:font-black">
-                  Master Digital Marketing in Delhi
-                </span>{' '}
-                <span className="relative inline-block text-[#FF6B00] font-extrabold sm:font-black">
-                  with AI
-                  <svg
-                    className="absolute left-0 -bottom-1 sm:-bottom-1.5 w-full h-[5px] sm:h-[6px] text-[#FF6B00]"
-                    viewBox="0 0 85 8"
-                    fill="none"
-                    xmlns="http://www.w3.org/2000/svg"
-                    preserveAspectRatio="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M1.5 5.5C24.5 2 60.5 2 83.5 5.5"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                </span>
-                {', '}
-                <span className="font-semibold text-[#072B57]/80">
-                  at CBM Academy
+                  CBM Academy - AI Test Successful
                 </span>
               </motion.h1>
             </div>

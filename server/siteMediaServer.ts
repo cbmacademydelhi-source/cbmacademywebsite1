@@ -859,3 +859,322 @@ export async function saveUploadedBlogImage(
     storage: 'supabase',
   };
 }
+
+// ==============================================================================
+// TESTIMONIAL VIDEOS STORAGE (`testimonial-videos` bucket)
+// ==============================================================================
+export const TESTIMONIAL_VIDEOS_BUCKET = (
+  process.env.SUPABASE_TESTIMONIAL_VIDEOS_BUCKET || 'testimonial-videos'
+).trim() || 'testimonial-videos';
+
+const MAX_TESTIMONIAL_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
+const TESTIMONIAL_VIDEO_ALLOWED_MIMES = [
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+];
+
+function detectVideoFormatFromMagicBytes(
+  buffer: Buffer,
+  mimeHint?: string
+): { ext: string; mime: string } | null {
+  if (!buffer || buffer.length < 12) return null;
+
+  // WebM / Matroska EBML header: 1A 45 DF A3
+  if (
+    buffer[0] === 0x1a &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0xdf &&
+    buffer[3] === 0xa3
+  ) {
+    return { ext: 'webm', mime: 'video/webm' };
+  }
+
+  // ISO Base Media File Format (MP4 / QuickTime MOV): bytes 4..7 == 'ftyp'
+  const boxType = buffer.subarray(4, 8).toString('ascii');
+  if (boxType === 'ftyp') {
+    const majorBrand = buffer.subarray(8, 12).toString('ascii').trim().toLowerCase();
+    const hint = (mimeHint || '').toLowerCase();
+    if (majorBrand === 'qt' || hint === 'video/quicktime') {
+      return { ext: 'mov', mime: 'video/quicktime' };
+    }
+    return { ext: 'mp4', mime: 'video/mp4' };
+  }
+
+  // Some QuickTime MOV files begin with 'wide', 'mdat', 'moov', or 'free' atoms at offset 4
+  if (
+    (boxType === 'moov' || boxType === 'wide' || boxType === 'mdat' || boxType === 'free') &&
+    (mimeHint || '').toLowerCase() === 'video/quicktime'
+  ) {
+    return { ext: 'mov', mime: 'video/quicktime' };
+  }
+
+  return null;
+}
+
+function isSafeTestimonialStoragePath(storagePath: unknown): storagePath is string {
+  if (typeof storagePath !== 'string') return false;
+  const trimmed = storagePath.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.startsWith('/')) return false;
+  return /^(videos|thumbnails)\/[a-zA-Z0-9._-]+$/.test(trimmed);
+}
+
+/**
+ * Validates and uploads a Student Testimonial Video to Supabase Storage
+ * `testimonial-videos` bucket under `videos/`.
+ */
+export async function saveUploadedTestimonialVideo(
+  buffer: Buffer,
+  mimeHint?: string,
+  authToken?: string
+): Promise<{
+  url: string;
+  storagePath: string;
+  updatedAt: string;
+  mime: string;
+  sizeBytes: number;
+  storage: 'supabase';
+}> {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    const err = new Error('Video file data is required.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  if (buffer.length > MAX_TESTIMONIAL_VIDEO_BYTES) {
+    const err = new Error('Video exceeds the 100 MB maximum file size.');
+    (err as any).status = 413;
+    throw err;
+  }
+
+  const detected = detectVideoFormatFromMagicBytes(buffer, mimeHint);
+  if (!detected) {
+    const err = new Error(
+      'Unsupported video format. Only valid MP4, WebM, or MOV video files are allowed.'
+    );
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const safeToken = crypto.randomBytes(6).toString('hex');
+  const safeFilename = `review_${Date.now()}_${safeToken}.${detected.ext}`;
+  const storagePath = `videos/${safeFilename}`;
+  const updatedAt = new Date().toISOString();
+
+  const { client, hasServiceRole } = getSupabaseClientForMedia(authToken);
+  if (!client) {
+    const err = new Error('Cloud storage is not configured.');
+    (err as any).status = 502;
+    throw err;
+  }
+
+  const attemptUpload = async () =>
+    withTimeout(
+      client.storage.from(TESTIMONIAL_VIDEOS_BUCKET).upload(storagePath, buffer, {
+        contentType: detected.mime,
+        cacheControl: '31536000',
+        upsert: true,
+      }),
+      60000
+    );
+
+  let { error } = await attemptUpload();
+
+  if (error && hasServiceRole && /bucket not found/i.test(error.message || '')) {
+    const { error: createErr } = await withTimeout(
+      client.storage.createBucket(TESTIMONIAL_VIDEOS_BUCKET, {
+        public: true,
+        fileSizeLimit: MAX_TESTIMONIAL_VIDEO_BYTES,
+        allowedMimeTypes: TESTIMONIAL_VIDEO_ALLOWED_MIMES,
+      }),
+      8000
+    );
+    if (!createErr || /already exists/i.test(createErr.message || '')) {
+      const retry = await attemptUpload();
+      error = retry.error;
+    }
+  }
+
+  if (error) {
+    const rawMsg = error.message || 'Video storage upload failed.';
+    const isBucketMissing = /bucket not found/i.test(rawMsg);
+    const isPermissionErr = /row-level security|unauthorized|permission|not allowed/i.test(rawMsg);
+    const err = new Error(
+      isBucketMissing
+        ? "Supabase Storage bucket 'testimonial-videos' is not created yet. Run supabase_testimonial_videos_schema.sql in Supabase SQL Editor."
+        : isPermissionErr
+        ? 'Storage denied video upload permission. Sign in with your Admin account and ensure testimonial-videos storage policies are configured.'
+        : `Testimonial video upload failed: ${rawMsg}`
+    );
+    (err as any).status = isPermissionErr ? 403 : 502;
+    throw err;
+  }
+
+  const { data: pubData } = client.storage
+    .from(TESTIMONIAL_VIDEOS_BUCKET)
+    .getPublicUrl(storagePath);
+
+  if (!pubData?.publicUrl || !isSafeMediaUrl(pubData.publicUrl)) {
+    const err = new Error('Video uploaded but public URL could not be generated.');
+    (err as any).status = 502;
+    throw err;
+  }
+
+  return {
+    url: pubData.publicUrl,
+    storagePath,
+    updatedAt,
+    mime: detected.mime,
+    sizeBytes: buffer.length,
+    storage: 'supabase',
+  };
+}
+
+/**
+ * Validates and uploads a Testimonial Video poster thumbnail to Supabase Storage
+ * `testimonial-videos` bucket under `thumbnails/`.
+ */
+export async function saveUploadedTestimonialThumbnail(
+  base64Payload: string,
+  authToken?: string
+): Promise<{
+  url: string;
+  storagePath: string;
+  updatedAt: string;
+  mime: string;
+  sizeBytes: number;
+  storage: 'supabase';
+}> {
+  if (typeof base64Payload !== 'string' || !base64Payload.trim()) {
+    const err = new Error('Thumbnail image data is required.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const cleanedBase64 = base64Payload.replace(/^data:[^;]+;base64,/i, '').trim();
+  if (cleanedBase64.length > Math.ceil(MAX_IMAGE_BYTES * 1.4)) {
+    const err = new Error('Thumbnail image exceeds the 10 MB maximum file size.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const buffer = Buffer.from(cleanedBase64, 'base64');
+  if (!buffer || buffer.length === 0) {
+    const err = new Error('Thumbnail file could not be decoded.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    const err = new Error('Thumbnail image exceeds the 10 MB maximum file size.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const detected = detectImageFormatFromMagicBytes(buffer);
+  if (!detected || !['image/png', 'image/jpeg', 'image/webp'].includes(detected.mime)) {
+    const err = new Error('Only valid PNG, JPG, or WebP thumbnail images are allowed.');
+    (err as any).status = 400;
+    throw err;
+  }
+
+  const safeToken = crypto.randomBytes(6).toString('hex');
+  const safeFilename = `thumb_${Date.now()}_${safeToken}.${detected.ext}`;
+  const storagePath = `thumbnails/${safeFilename}`;
+  const updatedAt = new Date().toISOString();
+
+  const { client, hasServiceRole } = getSupabaseClientForMedia(authToken);
+  if (!client) {
+    const err = new Error('Cloud storage is not configured.');
+    (err as any).status = 502;
+    throw err;
+  }
+
+  const attemptUpload = async () =>
+    withTimeout(
+      client.storage.from(TESTIMONIAL_VIDEOS_BUCKET).upload(storagePath, buffer, {
+        contentType: detected.mime,
+        cacheControl: '31536000',
+        upsert: true,
+      }),
+      15000
+    );
+
+  let { error } = await attemptUpload();
+
+  if (error && hasServiceRole && /bucket not found/i.test(error.message || '')) {
+    const { error: createErr } = await withTimeout(
+      client.storage.createBucket(TESTIMONIAL_VIDEOS_BUCKET, {
+        public: true,
+        fileSizeLimit: MAX_TESTIMONIAL_VIDEO_BYTES,
+        allowedMimeTypes: TESTIMONIAL_VIDEO_ALLOWED_MIMES,
+      }),
+      8000
+    );
+    if (!createErr || /already exists/i.test(createErr.message || '')) {
+      const retry = await attemptUpload();
+      error = retry.error;
+    }
+  }
+
+  if (error) {
+    const rawMsg = error.message || 'Thumbnail upload failed.';
+    const err = new Error(
+      /bucket not found/i.test(rawMsg)
+        ? "Supabase Storage bucket 'testimonial-videos' is not created yet. Run supabase_testimonial_videos_schema.sql in Supabase SQL Editor."
+        : /row-level security|unauthorized|permission|not allowed/i.test(rawMsg)
+        ? 'Storage denied thumbnail upload permission.'
+        : `Thumbnail upload failed: ${rawMsg}`
+    );
+    (err as any).status = /row-level security|unauthorized|permission/i.test(rawMsg) ? 403 : 502;
+    throw err;
+  }
+
+  const { data: pubData } = client.storage
+    .from(TESTIMONIAL_VIDEOS_BUCKET)
+    .getPublicUrl(storagePath);
+
+  if (!pubData?.publicUrl || !isSafeMediaUrl(pubData.publicUrl)) {
+    const err = new Error('Thumbnail uploaded but public URL could not be generated.');
+    (err as any).status = 502;
+    throw err;
+  }
+
+  return {
+    url: pubData.publicUrl,
+    storagePath,
+    updatedAt,
+    mime: detected.mime,
+    sizeBytes: buffer.length,
+    storage: 'supabase',
+  };
+}
+
+/**
+ * Deletes replaced or removed files from the `testimonial-videos` bucket.
+ */
+export async function removeTestimonialStoragePaths(
+  paths: (string | null | undefined)[],
+  authToken?: string
+): Promise<void> {
+  const safePaths = Array.from(
+    new Set(paths.filter((p): p is string => isSafeTestimonialStoragePath(p)))
+  );
+  if (safePaths.length === 0) return;
+
+  const { client } = getSupabaseClientForMedia(authToken);
+  if (!client) return;
+
+  try {
+    await withTimeout(
+      client.storage.from(TESTIMONIAL_VIDEOS_BUCKET).remove(safePaths),
+      10000
+    );
+  } catch (err) {
+    console.warn('[TestimonialVideos] Storage cleanup notice:', err);
+  }
+}
+

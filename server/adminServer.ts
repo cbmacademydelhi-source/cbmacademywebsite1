@@ -1,5 +1,6 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseServer, getSupabaseForRequest } from './supabaseServer.ts';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -88,6 +89,18 @@ export interface AdminCertificate {
   instructor?: string;
   qr_code_seed?: string;
   credential_url?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AdminTestimonial {
+  id: string;
+  student_name: string;
+  designation: string;
+  video_url: string;
+  thumbnail_url?: string | null;
+  display_order: number;
+  is_active: boolean;
   created_at?: string;
   updated_at?: string;
 }
@@ -1072,4 +1085,483 @@ export async function deleteAdminImage(id: string): Promise<boolean> {
   saveStore();
   return true;
 }
+
+// ==============================================================================
+// STUDENT VIDEO TESTIMONIALS (Persistent Supabase `testimonials` table)
+// ==============================================================================
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const IMAGEKIT_VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|m3u8|ogg|ogv)$/i;
+const MAX_URL_LENGTH = 2048;
+
+function createHttpError(message: string, status: number): Error {
+  const err = new Error(message);
+  (err as any).status = status;
+  return err;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === '0.0.0.0' ||
+    host === '169.254.169.254' ||
+    host.endsWith('.local') ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  );
+}
+
+export function isValidImageKitVideoUrlServer(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH) return false;
+  if (/(?:^|\/)\.\.?(?:\/|$)|%2e%2e/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+
+    const host = parsed.hostname.toLowerCase();
+    const isImageKitHost =
+      host === 'ik.imagekit.io' ||
+      (host.endsWith('.imagekit.io') && host.length > '.imagekit.io'.length);
+    if (!isImageKitHost) return false;
+
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.some((seg) => seg === '.' || seg === '..')) return false;
+
+    // ik.imagekit.io URLs must include /<imagekit_id>/<file_path>
+    if (host === 'ik.imagekit.io' && segments.length < 2) return false;
+    if (segments.length < 1) return false;
+
+    const lastSegment = decodeURIComponent(segments[segments.length - 1]);
+    return IMAGEKIT_VIDEO_EXT_REGEX.test(lastSegment);
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeThumbnailUrlServer(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return false;
+    return parsed.pathname.length > 1;
+  } catch {
+    return false;
+  }
+}
+
+function isMissingTestimonialColumnError(error: any, columnName: string): boolean {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '');
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    new RegExp(`\\b${columnName}\\b`, 'i').test(msg)
+  );
+}
+
+function mapTestimonialSupabaseError(error: any, fallbackMessage: string): Error {
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '');
+
+  if (code === '42501' || /row-level security|permission denied/i.test(msg)) {
+    return createHttpError(
+      'Forbidden: Supabase RLS rejected this write. Sign in with an authorized Supabase admin account or configure SUPABASE_SERVICE_ROLE_KEY on the server.',
+      403
+    );
+  }
+  if (code === '42P01' || code === 'PGRST205' || /relation .*testimonials.* does not exist/i.test(msg)) {
+    return createHttpError(
+      "Supabase 'testimonials' table is not initialized yet. Run supabase_testimonials_schema.sql in Supabase SQL Editor.",
+      503
+    );
+  }
+  if (code === '23514') {
+    return createHttpError(
+      'Invalid testimonial field values. Ensure video_url is a valid HTTPS ImageKit video URL and display_order is non-negative.',
+      400
+    );
+  }
+  return createHttpError(msg || fallbackMessage, 500);
+}
+
+function normalizeServerTestimonialRow(raw: any): AdminTestimonial {
+  const isActive =
+    typeof raw?.is_active === 'boolean'
+      ? raw.is_active
+      : typeof raw?.is_published === 'boolean'
+      ? raw.is_published
+      : true;
+
+  const rawOrder = Number(raw?.display_order);
+  const displayOrder = Number.isFinite(rawOrder) && rawOrder >= 0 ? Math.floor(rawOrder) : 1;
+
+  return {
+    id: String(raw?.id || '').trim(),
+    student_name: String(raw?.student_name || '').trim(),
+    designation: String(raw?.designation || 'Student').trim() || 'Student',
+    video_url: String(raw?.video_url || '').trim(),
+    thumbnail_url: raw?.thumbnail_url ? String(raw.thumbnail_url).trim() : null,
+    display_order: displayOrder,
+    is_active: isActive,
+    created_at: raw?.created_at ? String(raw.created_at) : undefined,
+    updated_at: raw?.updated_at ? String(raw.updated_at) : undefined,
+  };
+}
+
+export async function getAdminTestimonials(authToken?: string): Promise<AdminTestimonial[]> {
+  const supabase = getSupabaseForRequest(authToken);
+  if (!supabase) {
+    throw createHttpError('Supabase is not configured on the server.', 503);
+  }
+
+  const { data, error } = await supabase
+    .from('testimonials')
+    .select('*')
+    .order('display_order', { ascending: true })
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    throw mapTestimonialSupabaseError(error, 'Failed to load testimonials from Supabase.');
+  }
+
+  return Array.isArray(data) ? data.map(normalizeServerTestimonialRow) : [];
+}
+
+export async function getPublicActiveTestimonials(): Promise<AdminTestimonial[]> {
+  const supabase = getSupabaseServer();
+  if (!supabase) {
+    return [];
+  }
+
+  const queryByCol = async (col: 'is_active' | 'is_published') =>
+    supabase
+      .from('testimonials')
+      .select('*')
+      .eq(col, true)
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: false });
+
+  let { data, error } = await queryByCol('is_active');
+
+  if (error && isMissingTestimonialColumnError(error, 'is_active')) {
+    const retry = await queryByCol('is_published');
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error || !Array.isArray(data)) {
+    return [];
+  }
+
+  return data
+    .map(normalizeServerTestimonialRow)
+    .filter((item) => item.is_active && isValidImageKitVideoUrlServer(item.video_url));
+}
+
+export async function saveAdminTestimonial(
+  input: Partial<AdminTestimonial>,
+  authToken?: string
+): Promise<AdminTestimonial> {
+  const studentName = String(input.student_name || '').trim();
+  if (!studentName || studentName.length > 120) {
+    throw createHttpError('Student Name is required (up to 120 characters).', 400);
+  }
+
+  const videoUrl = String(input.video_url || '').trim();
+  if (!isValidImageKitVideoUrlServer(videoUrl)) {
+    throw createHttpError(
+      'Please provide a valid ImageKit HTTPS video URL ending in a supported video format (.mp4, .webm, .mov, .m4v, .m3u8, .ogg, .ogv), e.g. https://ik.imagekit.io/your_id/video.mp4.',
+      400
+    );
+  }
+
+  const rawThumb = String(input.thumbnail_url || '').trim();
+  let thumbnailUrl: string | null = null;
+  if (rawThumb) {
+    if (!isSafeThumbnailUrlServer(rawThumb)) {
+      throw createHttpError('Thumbnail URL must be a valid public HTTPS image URL.', 400);
+    }
+    thumbnailUrl = rawThumb;
+  }
+
+  const designation = String(input.designation || 'Student').trim().slice(0, 120) || 'Student';
+  const parsedOrder = Number(input.display_order);
+  const displayOrder =
+    Number.isFinite(parsedOrder) && parsedOrder >= 0 ? Math.floor(parsedOrder) : 1;
+  const isActive = typeof input.is_active === 'boolean' ? input.is_active : true;
+
+  const incomingId = String(input.id || '').trim();
+  const isEditingExisting = Boolean(incomingId);
+  if (isEditingExisting && !UUID_REGEX.test(incomingId)) {
+    throw createHttpError('Invalid testimonial identifier.', 400);
+  }
+
+  const id = isEditingExisting ? incomingId : crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  const supabase = getSupabaseForRequest(authToken);
+  if (!supabase) {
+    throw createHttpError('Supabase is not configured on the server.', 503);
+  }
+
+  const buildPayload = (activeCol: 'is_active' | 'is_published') => {
+    const base: Record<string, any> = {
+      id,
+      student_name: studentName,
+      designation,
+      video_url: videoUrl,
+      thumbnail_url: thumbnailUrl,
+      display_order: displayOrder,
+      updated_at: now,
+    };
+    base[activeCol] = isActive;
+    if (!isEditingExisting) {
+      base.created_at = input.created_at || now;
+    }
+    return base;
+  };
+
+  const runUpsert = async (activeCol: 'is_active' | 'is_published') =>
+    supabase
+      .from('testimonials')
+      .upsert([buildPayload(activeCol)], { onConflict: 'id' })
+      .select()
+      .maybeSingle();
+
+  let { data, error } = await runUpsert('is_active');
+
+  if (error && isMissingTestimonialColumnError(error, 'is_active')) {
+    const retry = await runUpsert('is_published');
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error) {
+    throw mapTestimonialSupabaseError(error, 'Failed to save testimonial to Supabase.');
+  }
+
+  return normalizeServerTestimonialRow(
+    data || {
+      id,
+      student_name: studentName,
+      designation,
+      video_url: videoUrl,
+      thumbnail_url: thumbnailUrl,
+      display_order: displayOrder,
+      is_active: isActive,
+      created_at: input.created_at || now,
+      updated_at: now,
+    }
+  );
+}
+
+export async function updateAdminTestimonial(
+  id: string,
+  input: Partial<AdminTestimonial>,
+  authToken?: string
+): Promise<AdminTestimonial> {
+  const cleanId = String(id || '').trim();
+  if (!UUID_REGEX.test(cleanId)) {
+    throw createHttpError('Invalid testimonial identifier.', 400);
+  }
+
+  const supabase = getSupabaseForRequest(authToken);
+  if (!supabase) {
+    throw createHttpError('Supabase is not configured on the server.', 503);
+  }
+
+  const updates: Record<string, any> = {
+    updated_at: new Date().toISOString(),
+  };
+
+  if (input.student_name !== undefined) {
+    const studentName = String(input.student_name || '').trim();
+    if (!studentName || studentName.length > 120) {
+      throw createHttpError('Student Name is required (up to 120 characters).', 400);
+    }
+    updates.student_name = studentName;
+  }
+
+  if (input.designation !== undefined) {
+    const designation = String(input.designation || '').trim().slice(0, 120);
+    if (!designation) {
+      throw createHttpError('Designation cannot be empty.', 400);
+    }
+    updates.designation = designation;
+  }
+
+  if (input.video_url !== undefined) {
+    const videoUrl = String(input.video_url || '').trim();
+    if (!isValidImageKitVideoUrlServer(videoUrl)) {
+      throw createHttpError(
+        'Please provide a valid ImageKit HTTPS video URL ending in a supported video format (.mp4, .webm, .mov, .m4v, .m3u8, .ogg, .ogv).',
+        400
+      );
+    }
+    updates.video_url = videoUrl;
+  }
+
+  if (input.thumbnail_url !== undefined) {
+    const rawThumb = String(input.thumbnail_url || '').trim();
+    if (!rawThumb) {
+      updates.thumbnail_url = null;
+    } else if (!isSafeThumbnailUrlServer(rawThumb)) {
+      throw createHttpError('Thumbnail URL must be a valid public HTTPS image URL.', 400);
+    } else {
+      updates.thumbnail_url = rawThumb;
+    }
+  }
+
+  if (input.display_order !== undefined) {
+    const parsedOrder = Number(input.display_order);
+    if (!Number.isFinite(parsedOrder) || parsedOrder < 0) {
+      throw createHttpError('Display order must be a non-negative integer.', 400);
+    }
+    updates.display_order = Math.floor(parsedOrder);
+  }
+
+  const hasActiveUpdate = typeof input.is_active === 'boolean';
+  if (input.is_active !== undefined && !hasActiveUpdate) {
+    throw createHttpError('is_active must be a boolean.', 400);
+  }
+
+  if (Object.keys(updates).length === 1 && !hasActiveUpdate) {
+    throw createHttpError('No valid fields provided to update.', 400);
+  }
+
+  const runUpdate = async (activeCol: 'is_active' | 'is_published') => {
+    const payload = { ...updates };
+    if (hasActiveUpdate) {
+      payload[activeCol] = input.is_active;
+    }
+    return supabase
+      .from('testimonials')
+      .update(payload)
+      .eq('id', cleanId)
+      .select()
+      .maybeSingle();
+  };
+
+  let { data, error } = await runUpdate('is_active');
+
+  if (hasActiveUpdate && error && isMissingTestimonialColumnError(error, 'is_active')) {
+    const retry = await runUpdate('is_published');
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error) {
+    throw mapTestimonialSupabaseError(error, 'Failed to update testimonial in Supabase.');
+  }
+
+  if (!data) {
+    throw createHttpError('Testimonial not found.', 404);
+  }
+
+  return normalizeServerTestimonialRow(data);
+}
+
+export async function setAdminTestimonialStatus(
+  id: string,
+  isActive: boolean,
+  authToken?: string
+): Promise<AdminTestimonial> {
+  if (typeof isActive !== 'boolean') {
+    throw createHttpError('is_active boolean flag is required.', 400);
+  }
+  return updateAdminTestimonial(id, { is_active: isActive }, authToken);
+}
+
+export async function reorderAdminTestimonials(
+  orderedIds: string[],
+  authToken?: string
+): Promise<AdminTestimonial[]> {
+  if (!Array.isArray(orderedIds) || orderedIds.length === 0 || orderedIds.length > 200) {
+    throw createHttpError('A valid list of testimonial IDs is required to reorder.', 400);
+  }
+
+  const cleanIds = orderedIds
+    .map((id) => String(id || '').trim())
+    .filter((id) => UUID_REGEX.test(id));
+
+  if (cleanIds.length !== orderedIds.length) {
+    throw createHttpError('One or more testimonial IDs are invalid.', 400);
+  }
+
+  if (new Set(cleanIds).size !== cleanIds.length) {
+    throw createHttpError('Duplicate testimonial IDs are not allowed when reordering.', 400);
+  }
+
+  const supabase = getSupabaseForRequest(authToken);
+  if (!supabase) {
+    throw createHttpError('Supabase is not configured on the server.', 503);
+  }
+
+  const now = new Date().toISOString();
+  for (let i = 0; i < cleanIds.length; i++) {
+    const { data, error } = await supabase
+      .from('testimonials')
+      .update({ display_order: i + 1, updated_at: now })
+      .eq('id', cleanIds[i])
+      .select('id');
+    if (error) {
+      throw mapTestimonialSupabaseError(error, 'Failed to update testimonial display order.');
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      throw createHttpError(
+        'Could not update testimonial display order (record not found or blocked by permissions).',
+        404
+      );
+    }
+  }
+
+  return getAdminTestimonials(authToken);
+}
+
+export async function deleteAdminTestimonial(
+  id: string,
+  authToken?: string
+): Promise<boolean> {
+  const cleanId = String(id || '').trim();
+  if (!UUID_REGEX.test(cleanId)) {
+    throw createHttpError('Invalid testimonial identifier.', 400);
+  }
+
+  const supabase = getSupabaseForRequest(authToken);
+  if (!supabase) {
+    throw createHttpError('Supabase is not configured on the server.', 503);
+  }
+
+  const { data, error } = await supabase
+    .from('testimonials')
+    .delete()
+    .eq('id', cleanId)
+    .select('id');
+
+  if (error) {
+    throw mapTestimonialSupabaseError(error, 'Failed to delete testimonial from Supabase.');
+  }
+
+  if (!Array.isArray(data) || data.length === 0) {
+    throw createHttpError('Testimonial not found.', 404);
+  }
+
+  return true;
+}
+
+
 

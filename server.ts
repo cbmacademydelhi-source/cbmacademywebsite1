@@ -70,6 +70,13 @@ import {
   getAdminImages,
   saveAdminImage,
   deleteAdminImage,
+  getAdminTestimonials,
+  getPublicActiveTestimonials,
+  saveAdminTestimonial,
+  updateAdminTestimonial,
+  setAdminTestimonialStatus,
+  reorderAdminTestimonials,
+  deleteAdminTestimonial,
 } from './server/adminServer.ts';
 import {
   SITE_MEDIA_UPLOAD_DIR,
@@ -174,8 +181,9 @@ function isAuthorizedSupabaseAdminUser(user: any): boolean {
   if (!user) return false;
   const expectedEmail = getExpectedAdminEmail();
   const userEmail = String(user.email || '').trim().toLowerCase();
-  const metaRole = String(user.user_metadata?.role || user.app_metadata?.role || '').toLowerCase();
-  return userEmail === expectedEmail || metaRole === 'admin';
+  // Only trust server-controlled app_metadata.role (never user-writable user_metadata.role)
+  const appRole = String(user.app_metadata?.role || '').trim().toLowerCase();
+  return userEmail === expectedEmail || appRole === 'admin' || appRole === 'super_admin';
 }
 
 const requireAdminAuth = async (
@@ -200,13 +208,19 @@ const requireAdminAuth = async (
   if (supabase) {
     try {
       const { data, error } = await supabase.auth.getUser(token);
-      if (!error && data?.user && isAuthorizedSupabaseAdminUser(data.user)) {
-        (req as any).adminUser = {
-          email: data.user.email || getExpectedAdminEmail(),
-          role: 'admin',
-          id: data.user.id,
-        };
-        return next();
+      if (!error && data?.user) {
+        if (isAuthorizedSupabaseAdminUser(data.user)) {
+          (req as any).adminUser = {
+            email: data.user.email || getExpectedAdminEmail(),
+            role: 'admin',
+            id: data.user.id,
+          };
+          return next();
+        }
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Admin authorization required for this action',
+        });
       }
     } catch (err) {
       console.warn('[Admin Auth] Supabase token verification error:', err);
@@ -1568,6 +1582,109 @@ app.get('/api/public/blogs', async (_req, res) => {
     return res.status(200).json({ success: true, blogs });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// STUDENT VIDEO TESTIMONIALS ADMIN
+app.get('/api/admin/testimonials', requireAdminAuth, async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const testimonials = await getAdminTestimonials(extractBearerToken(req));
+    return res.status(200).json({ success: true, testimonials });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.post('/api/admin/testimonials', requireAdminAuth, async (req, res) => {
+  try {
+    const isCreate = !String(req.body?.id || '').trim();
+    const saved = await saveAdminTestimonial(req.body || {}, extractBearerToken(req));
+    return res.status(isCreate ? 201 : 200).json({ success: true, testimonial: saved });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.patch('/api/admin/testimonials/reorder', requireAdminAuth, async (req, res) => {
+  try {
+    const orderedIds = Array.isArray(req.body?.orderedIds) ? req.body.orderedIds : [];
+    const testimonials = await reorderAdminTestimonials(orderedIds, extractBearerToken(req));
+    return res.status(200).json({ success: true, testimonials });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.put('/api/admin/testimonials/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const updated = await updateAdminTestimonial(
+      req.params.id,
+      req.body || {},
+      extractBearerToken(req)
+    );
+    return res.status(200).json({ success: true, testimonial: updated });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.patch('/api/admin/testimonials/:id', requireAdminAuth, async (req, res) => {
+  try {
+    const updated = await updateAdminTestimonial(
+      req.params.id,
+      req.body || {},
+      extractBearerToken(req)
+    );
+    return res.status(200).json({ success: true, testimonial: updated });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.patch('/api/admin/testimonials/:id/status', requireAdminAuth, async (req, res) => {
+  try {
+    if (typeof req.body?.is_active !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'Request body must include boolean field is_active.',
+      });
+    }
+    const updated = await setAdminTestimonialStatus(
+      req.params.id,
+      req.body.is_active,
+      extractBearerToken(req)
+    );
+    return res.status(200).json({ success: true, testimonial: updated });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+app.delete('/api/admin/testimonials/:id', requireAdminAuth, async (req, res) => {
+  try {
+    await deleteAdminTestimonial(req.params.id, extractBearerToken(req));
+    return res.status(200).json({ success: true, message: 'Testimonial deleted successfully' });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    return res.status(status).json({ success: false, message: err.message });
+  }
+});
+
+// PUBLIC STUDENT VIDEO TESTIMONIALS (ONLY ACTIVE)
+app.get('/api/public/testimonials', async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const testimonials = await getPublicActiveTestimonials();
+    return res.status(200).json({ success: true, testimonials });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Failed to load testimonials.' });
   }
 });
 

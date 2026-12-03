@@ -12,13 +12,17 @@ import {
   Database,
   ChevronRight,
   AlertCircle,
+  Film,
 } from 'lucide-react';
 import {
   AdminBlog,
   AdminCertificate,
+  AdminTestimonial,
   fetchAdminBlogs,
   fetchAdminCertificates,
+  fetchAdminTestimonials,
   subscribeToBlogChanges,
+  subscribeToTestimonialChanges,
   getAdminUser,
   logoutAdmin,
   lastAdminApiError,
@@ -29,8 +33,9 @@ import { AdminWebinars } from './AdminWebinars';
 import { AdminBlogs } from './AdminBlogs';
 import { AdminImages } from './AdminImages';
 import { AdminCertificates } from './AdminCertificates';
+import { AdminTestimonials } from './AdminTestimonials';
 
-export type AdminTab = 'webinars' | 'blogs' | 'images' | 'certificates';
+export type AdminTab = 'webinars' | 'blogs' | 'testimonials' | 'images' | 'certificates';
 
 interface AdminLayoutProps {
   onLogout: () => void;
@@ -53,6 +58,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
 
   const [blogs, setBlogs] = useState<AdminBlog[]>([]);
   const [certificates, setCertificates] = useState<AdminCertificate[]>([]);
+  const [testimonials, setTestimonials] = useState<AdminTestimonial[]>([]);
 
   const [loading, setLoading] = useState<boolean>(false);
 
@@ -63,15 +69,19 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     setDbError(null);
 
     try {
-      const [certsRes, blogsRes] = await Promise.all([
+      const [certsRes, blogsRes, testimonialsRes] = await Promise.all([
         fetchAdminCertificates(),
         fetchAdminBlogs(),
+        fetchAdminTestimonials(),
       ]);
       if (Array.isArray(certsRes)) {
         setCertificates(certsRes);
       }
       if (Array.isArray(blogsRes)) {
         setBlogs(blogsRes);
+      }
+      if (Array.isArray(testimonialsRes)) {
+        setTestimonials(testimonialsRes);
       }
 
       if (lastAdminApiError) {
@@ -91,8 +101,12 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     const unsubscribeBlogs = subscribeToBlogChanges(() => {
       loadAllData();
     });
+    const unsubscribeTestimonials = subscribeToTestimonialChanges(() => {
+      loadAllData();
+    });
     return () => {
       unsubscribeBlogs();
+      unsubscribeTestimonials();
     };
   }, [loadAllData]);
 
@@ -129,6 +143,12 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
       label: 'Blog Management',
       icon: FileText,
       badge: blogs.length > 0 ? blogs.length : undefined,
+    },
+    {
+      id: 'testimonials',
+      label: 'Student Testimonials',
+      icon: Film,
+      badge: testimonials.length > 0 ? testimonials.length : undefined,
     },
     {
       id: 'images',
@@ -269,6 +289,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
               <h2 className="text-base font-bold text-slate-900">
                 {activeTab === 'webinars' && 'Webinars & Masterclasses'}
                 {activeTab === 'blogs' && 'Blog Management'}
+                {activeTab === 'testimonials' && 'Student Testimonials'}
                 {activeTab === 'images' && 'Images & Banners'}
                 {activeTab === 'certificates' && 'Certificates Registry'}
               </h2>
@@ -338,6 +359,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
 
                 {activeTab === 'blogs' && (
                   <AdminBlogs blogs={blogs} onRefresh={loadAllData} />
+                )}
+
+                {activeTab === 'testimonials' && (
+                  <AdminTestimonials testimonials={testimonials} onRefresh={loadAllData} />
                 )}
 
                 {activeTab === 'images' && <AdminImages onRefresh={loadAllData} />}
