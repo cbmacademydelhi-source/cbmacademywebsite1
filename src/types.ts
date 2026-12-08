@@ -182,13 +182,21 @@ export interface WebinarRegistration {
   registeredAt?: string;
   paid_at?: string | null;
   confirmation_email_sent_at?: string | null;
+  whatsapp_confirmation_sent_at?: string | null;
+  followup_sent_at?: string | null;
   attendance_status?: 'attended' | 'not_attended';
 }
+
+export type WebinarReminderType =
+  | '24h_before'
+  | '1h_before'
+  | '15m_before'
+  | 'post_webinar_followup';
 
 export interface ReminderLog {
   id: string;
   registration_id: string;
-  reminder_type: '24h_before' | '1h_before' | '15m_before';
+  reminder_type: WebinarReminderType;
   scheduled_at: string;
   sent_at?: string | null;
   delivery_status: 'pending' | 'sent' | 'failed' | 'skipped';

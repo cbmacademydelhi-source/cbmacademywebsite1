@@ -196,13 +196,21 @@ export interface NewRegistrationRecord {
   created_at?: string;
   paid_at?: string | null;
   confirmation_email_sent_at?: string | null;
+  whatsapp_confirmation_sent_at?: string | null;
+  followup_sent_at?: string | null;
   attendance_status?: 'attended' | 'not_attended';
 }
+
+export type ServerReminderType =
+  | '24h_before'
+  | '1h_before'
+  | '15m_before'
+  | 'post_webinar_followup';
 
 export interface ServerReminderLog {
   id: string;
   registration_id: string;
-  reminder_type: '24h_before' | '1h_before' | '15m_before';
+  reminder_type: ServerReminderType;
   scheduled_at: string;
   sent_at?: string | null;
   delivery_status: 'pending' | 'sent' | 'failed' | 'skipped';
@@ -215,6 +223,94 @@ const memoryWebinars: ServerWebinarRecord[] = [];
 
 const memoryRegistrations: NewRegistrationRecord[] = [];
 const memoryReminderLogs: ServerReminderLog[] = [];
+
+function mapWebsiteSubmissionToRegistration(s: any): NewRegistrationRecord {
+  const fd = s?.form_data || {};
+  return {
+    id: fd.id || String(s.id),
+    webinar_id: fd.webinar_id || 'webinar-live-masterclass',
+    webinar_title: fd.webinar_title || s.course || 'Live Webinar',
+    full_name: s.name || fd.full_name || '',
+    email: (s.email || fd.email || '').trim().toLowerCase(),
+    whatsapp_number: s.phone || fd.whatsapp_number || fd.phone || '',
+    phone: s.phone || fd.phone || fd.whatsapp_number || '',
+    role: fd.role || 'Student',
+    experience_level: fd.experience_level || 'Beginner',
+    company_or_college: fd.company_or_college || null,
+    learning_goal: fd.learning_goal || s.message || null,
+    message: s.message || fd.message || null,
+    email_reminders_consent: fd.email_reminders_consent ?? true,
+    whatsapp_updates_consent: fd.whatsapp_updates_consent ?? true,
+    registration_type: fd.registration_type || (Number(fd.amount) > 0 ? 'paid' : 'free'),
+    amount: Number(fd.amount) || 0,
+    currency: fd.currency || 'INR',
+    payment_status: fd.payment_status || 'not_required',
+    registration_status: fd.registration_status || 'approved',
+    payment_reference: fd.payment_reference || fd.reference || null,
+    razorpay_order_id: fd.razorpay_order_id || null,
+    razorpay_payment_id: fd.razorpay_payment_id || null,
+    razorpay_signature: fd.razorpay_signature || null,
+    razorpay_qr_id: fd.razorpay_qr_id || null,
+    paid_at: fd.paid_at || null,
+    confirmation_email_sent_at: fd.confirmation_email_sent_at || null,
+    whatsapp_confirmation_sent_at: fd.whatsapp_confirmation_sent_at || null,
+    followup_sent_at: fd.followup_sent_at || null,
+    attendance_status: fd.attendance_status || undefined,
+    registered_at: fd.registered_at || s.created_at || new Date().toISOString(),
+    created_at: s.created_at || fd.created_at || new Date().toISOString(),
+  };
+}
+
+async function syncWebsiteSubmissionRegistration(
+  reg: NewRegistrationRecord,
+  patch: Partial<NewRegistrationRecord>
+): Promise<void> {
+  const supabase = getSupabaseServer();
+  if (!supabase) return;
+
+  try {
+    const { data: rows, error } = await withTimeout(
+      supabase
+        .from('website_submissions')
+        .select('id, form_data')
+        .eq('form_type', 'webinar_registration')
+        .order('created_at', { ascending: false })
+        .limit(100),
+      2000
+    );
+
+    if (!error && Array.isArray(rows)) {
+      const match = rows.find((row: any) => {
+        const fd = row?.form_data || {};
+        return (
+          (reg.id && (fd.id === reg.id || String(row.id) === String(reg.id))) ||
+          (reg.razorpay_order_id && fd.razorpay_order_id === reg.razorpay_order_id) ||
+          (reg.payment_reference &&
+            (fd.payment_reference === reg.payment_reference || fd.reference === reg.payment_reference))
+        );
+      });
+
+      if (match) {
+        const mergedFormData = {
+          ...(match.form_data || {}),
+          ...reg,
+          ...patch,
+          reference: patch.payment_reference || reg.payment_reference || match.form_data?.reference,
+        };
+        await withTimeout(
+          supabase
+            .from('website_submissions')
+            .update({ form_data: mergedFormData })
+            .eq('id', match.id),
+          2000
+        );
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn('[Supabase] syncWebsiteSubmissionRegistration notice:', err);
+  }
+}
 
 /**
  * Check if the user has already registered for this webinar
@@ -235,6 +331,28 @@ export async function checkExistingRegistration(email: string, webinarId: string
       const { data, error } = await withTimeout(query, 2500);
       if (!error && data) {
         return { exists: true, record: data };
+      }
+
+      // Fallback check in website_submissions when webinar_registrations is absent
+      const subQuery = supabase
+        .from('website_submissions')
+        .select('*')
+        .eq('form_type', 'webinar_registration')
+        .ilike('email', cleanEmail)
+        .order('created_at', { ascending: false })
+        .limit(20);
+      const { data: subRows, error: subErr } = await withTimeout(subQuery, 2000);
+      if (!subErr && Array.isArray(subRows)) {
+        const matched = subRows
+          .map(mapWebsiteSubmissionToRegistration)
+          .find(
+            (r) =>
+              r.webinar_id === webinarId &&
+              (r.payment_status === 'paid' || r.payment_status === 'not_required')
+          );
+        if (matched) {
+          return { exists: true, record: matched };
+        }
       }
     } catch (err) {
       console.warn('[Supabase] checkExistingRegistration notice:', err);
@@ -271,6 +389,22 @@ export async function getWebinarRegistrationCount(webinarId: string): Promise<nu
       const { count, error } = await withTimeout(query, 2500);
       if (!error && typeof count === 'number') {
         return count;
+      }
+
+      const subQuery = supabase
+        .from('website_submissions')
+        .select('id, form_data')
+        .eq('form_type', 'webinar_registration')
+        .limit(500);
+      const { data: subRows, error: subErr } = await withTimeout(subQuery, 2000);
+      if (!subErr && Array.isArray(subRows)) {
+        return subRows.filter((row: any) => {
+          const fd = row?.form_data || {};
+          return (
+            fd.webinar_id === webinarId &&
+            (fd.payment_status === 'paid' || fd.payment_status === 'not_required')
+          );
+        }).length;
       }
     } catch (err) {
       console.warn('[Supabase] Error counting registrations:', err);
@@ -412,6 +546,38 @@ export async function getRegistrationByIdOrRef(
     } catch (err) {
       console.warn('[Supabase] Warning fetching registration by ref:', err);
     }
+
+    // Fallback: locate matching record in website_submissions
+    try {
+      const { data: subRows, error: subErr } = await withTimeout(
+        supabase
+          .from('website_submissions')
+          .select('*')
+          .eq('form_type', 'webinar_registration')
+          .order('created_at', { ascending: false })
+          .limit(100),
+        2000
+      );
+      if (!subErr && Array.isArray(subRows)) {
+        const matchedRow = subRows.find((row: any) => {
+          const fd = row?.form_data || {};
+          return (
+            String(row.id) === cleanId ||
+            fd.id === cleanId ||
+            fd.payment_reference === cleanId ||
+            fd.reference === cleanId ||
+            fd.razorpay_order_id === cleanId ||
+            fd.razorpay_payment_id === cleanId ||
+            fd.razorpay_qr_id === cleanId
+          );
+        });
+        if (matchedRow) {
+          return mapWebsiteSubmissionToRegistration(matchedRow);
+        }
+      }
+    } catch (subErr) {
+      console.warn('[Supabase] website_submissions lookup notice:', subErr);
+    }
   }
 
   const inMem = memoryRegistrations.find(
@@ -419,6 +585,7 @@ export async function getRegistrationByIdOrRef(
       r.id === cleanId ||
       r.payment_reference === cleanId ||
       r.razorpay_order_id === cleanId ||
+      r.razorpay_payment_id === cleanId ||
       r.razorpay_qr_id === cleanId
   );
   return inMem || null;
@@ -441,9 +608,44 @@ export async function markConfirmationEmailSent(registrationId: string): Promise
     }
   }
 
+  const existing = await getRegistrationByIdOrRef(registrationId);
+  if (existing) {
+    await syncWebsiteSubmissionRegistration(existing, { confirmation_email_sent_at: nowIso });
+  }
+
   const inMem = memoryRegistrations.find((r) => r.id === registrationId);
   if (inMem) {
     inMem.confirmation_email_sent_at = nowIso;
+  }
+}
+
+/**
+ * Mark WhatsApp confirmation dispatched timestamp
+ */
+export async function markWhatsAppConfirmationSent(registrationId: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const existing = await getRegistrationByIdOrRef(registrationId);
+  if (existing) {
+    await syncWebsiteSubmissionRegistration(existing, { whatsapp_confirmation_sent_at: nowIso });
+  }
+  const inMem = memoryRegistrations.find((r) => r.id === registrationId);
+  if (inMem) {
+    inMem.whatsapp_confirmation_sent_at = nowIso;
+  }
+}
+
+/**
+ * Mark post-webinar follow-up sent timestamp
+ */
+export async function markFollowupSent(registrationId: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const existing = await getRegistrationByIdOrRef(registrationId);
+  if (existing) {
+    await syncWebsiteSubmissionRegistration(existing, { followup_sent_at: nowIso });
+  }
+  const inMem = memoryRegistrations.find((r) => r.id === registrationId);
+  if (inMem) {
+    inMem.followup_sent_at = nowIso;
   }
 }
 
@@ -465,7 +667,10 @@ export async function approveRegistrationPayment(params: {
   error?: string;
 }> {
   const identifier = params.registrationId || params.orderId || params.qrId || '';
-  const reg = await getRegistrationByIdOrRef(identifier);
+  let reg = await getRegistrationByIdOrRef(identifier);
+  if (!reg && params.orderId && params.orderId !== identifier) {
+    reg = await getRegistrationByIdOrRef(params.orderId);
+  }
 
   if (!reg) {
     return { success: false, error: 'Registration not found' };
@@ -475,13 +680,15 @@ export async function approveRegistrationPayment(params: {
     return { success: true, registration: reg, alreadyApproved: true };
   }
 
-  if (params.expectedAmount && params.paidAmount < params.expectedAmount) {
+  if (params.expectedAmount && params.paidAmount + 0.01 < params.expectedAmount) {
     return { success: false, error: 'Payment amount mismatch' };
   }
 
   const paidAt = new Date().toISOString();
   reg.payment_status = 'paid';
   reg.registration_status = 'approved';
+  reg.amount = params.paidAmount;
+  reg.razorpay_order_id = params.orderId || reg.razorpay_order_id || null;
   reg.razorpay_payment_id = params.paymentId;
   reg.paid_at = paidAt;
   if (params.signature) {
@@ -496,6 +703,8 @@ export async function approveRegistrationPayment(params: {
         .update({
           payment_status: 'paid',
           registration_status: 'approved',
+          amount: params.paidAmount,
+          razorpay_order_id: reg.razorpay_order_id,
           razorpay_payment_id: params.paymentId,
           razorpay_signature: params.signature || null,
           paid_at: paidAt,
@@ -506,12 +715,28 @@ export async function approveRegistrationPayment(params: {
     console.warn('[Supabase] approveRegistrationPayment DB update warning:', err);
   }
 
-  const inMem = memoryRegistrations.find((r) => r.id === reg.id);
+  await syncWebsiteSubmissionRegistration(reg, {
+    payment_status: 'paid',
+    registration_status: 'approved',
+    amount: params.paidAmount,
+    razorpay_order_id: reg.razorpay_order_id,
+    razorpay_payment_id: params.paymentId,
+    razorpay_signature: params.signature || null,
+    paid_at: paidAt,
+  });
+
+  const inMem = memoryRegistrations.find(
+    (r) => r.id === reg!.id || (reg!.razorpay_order_id && r.razorpay_order_id === reg!.razorpay_order_id)
+  );
   if (inMem) {
     inMem.payment_status = 'paid';
     inMem.registration_status = 'approved';
+    inMem.amount = params.paidAmount;
+    inMem.razorpay_order_id = reg.razorpay_order_id;
     inMem.razorpay_payment_id = params.paymentId;
     inMem.paid_at = paidAt;
+  } else {
+    memoryRegistrations.unshift(reg);
   }
 
   return { success: true, registration: reg };
@@ -541,6 +766,8 @@ export async function updateRegistrationPaymentStatus(
   } catch (err) {
     console.warn('[Supabase] updateRegistrationPaymentStatus notice:', err);
   }
+
+  await syncWebsiteSubmissionRegistration(reg, updates);
 
   const inMem = memoryRegistrations.find((r) => r.id === reg.id);
   if (inMem) {
@@ -574,6 +801,7 @@ export async function toggleRegistrationAttendance(
   attended: boolean
 ): Promise<{ success: boolean; status: string }> {
   const newStatus = attended ? 'attended' : 'approved';
+  const attendanceStatus = attended ? 'attended' : 'not_attended';
   const supabase = getSupabaseServer();
   if (supabase) {
     try {
@@ -586,9 +814,18 @@ export async function toggleRegistrationAttendance(
     }
   }
 
+  const existing = await getRegistrationByIdOrRef(registrationId);
+  if (existing) {
+    await syncWebsiteSubmissionRegistration(existing, {
+      registration_status: newStatus as any,
+      attendance_status: attendanceStatus,
+    });
+  }
+
   const inMem = memoryRegistrations.find((r) => r.id === registrationId);
   if (inMem) {
     inMem.registration_status = newStatus as any;
+    inMem.attendance_status = attendanceStatus;
   }
 
   return { success: true, status: newStatus };
@@ -862,37 +1099,24 @@ export async function getAllRegistrations(filters?: {
           .order('created_at', { ascending: false });
 
         if (subData && subData.length > 0) {
-          const mappedSub: NewRegistrationRecord[] = subData.map((s: any) => {
-            const fd = s.form_data || {};
-            return {
-              id: fd.id || s.id,
-              webinar_id: fd.webinar_id || 'webinar-ai-tools-2026',
-              webinar_title: fd.webinar_title || s.course || 'Live Webinar',
-              full_name: s.name || fd.full_name || '',
-              email: s.email || fd.email || '',
-              whatsapp_number: s.phone || fd.whatsapp_number || '',
-              phone: s.phone || fd.phone || '',
-              role: fd.role || 'Student',
-              experience_level: fd.experience_level || 'Beginner',
-              company_or_college: fd.company_or_college || null,
-              learning_goal: fd.learning_goal || s.message || null,
-              message: s.message || fd.message || null,
-              email_reminders_consent: fd.email_reminders_consent ?? true,
-              whatsapp_updates_consent: fd.whatsapp_updates_consent ?? true,
-              registration_type: fd.registration_type || 'free',
-              amount: fd.amount || 0,
-              currency: fd.currency || 'INR',
-              payment_status: fd.payment_status || 'not_required',
-              registration_status: fd.registration_status || 'approved',
-              payment_reference: fd.reference || fd.payment_reference || 'CBM-WEB',
-              razorpay_order_id: fd.razorpay_order_id || null,
-              razorpay_payment_id: fd.razorpay_payment_id || null,
-              registered_at: s.created_at || fd.registered_at || new Date().toISOString(),
-              created_at: s.created_at || new Date().toISOString(),
-            };
-          });
+          const mappedSub: NewRegistrationRecord[] = subData
+            .map(mapWebsiteSubmissionToRegistration)
+            .filter((r) => {
+              if (filters?.webinarId && filters.webinarId !== 'all' && r.webinar_id !== filters.webinarId) return false;
+              if (filters?.type && filters.type !== 'all' && r.registration_type !== filters.type) return false;
+              if (filters?.status && filters.status !== 'all' && r.payment_status !== filters.status) return false;
+              if (filters?.role && filters.role !== 'all' && r.role !== filters.role) return false;
+              return true;
+            });
           const dbIds = new Set(mappedSub.map((r: any) => r.id));
-          const extraMem = memoryRegistrations.filter((m) => m.id && !dbIds.has(m.id));
+          const extraMem = memoryRegistrations.filter((m) => {
+            if (!m.id || dbIds.has(m.id)) return false;
+            if (filters?.webinarId && filters.webinarId !== 'all' && m.webinar_id !== filters.webinarId) return false;
+            if (filters?.type && filters.type !== 'all' && m.registration_type !== filters.type) return false;
+            if (filters?.status && filters.status !== 'all' && m.payment_status !== filters.status) return false;
+            if (filters?.role && filters.role !== 'all' && m.role !== filters.role) return false;
+            return true;
+          });
           return [...mappedSub, ...extraMem];
         }
       } catch (wsErr) {
@@ -913,11 +1137,11 @@ export async function getAllRegistrations(filters?: {
 }
 
 /**
- * Log reminder dispatch attempt (idempotent tracking)
+ * Log reminder or post-webinar follow-up dispatch attempt (idempotent tracking)
  */
 export async function logReminderAttempt(log: {
   registration_id: string;
-  reminder_type: '24h_before' | '1h_before' | '15m_before';
+  reminder_type: ServerReminderType;
   scheduled_at: string;
   sent_at?: string | null;
   delivery_status: 'pending' | 'sent' | 'failed' | 'skipped';
@@ -938,11 +1162,20 @@ export async function logReminderAttempt(log: {
     }
   }
 
-  memoryReminderLogs.unshift(fullLog);
+  const existingIdx = memoryReminderLogs.findIndex(
+    (item) =>
+      item.registration_id === log.registration_id &&
+      item.reminder_type === log.reminder_type
+  );
+  if (existingIdx >= 0) {
+    memoryReminderLogs[existingIdx] = fullLog;
+  } else {
+    memoryReminderLogs.unshift(fullLog);
+  }
 }
 
 /**
- * Fetch all reminder logs for admin view
+ * Fetch all reminder logs for admin view & idempotency checks
  */
 export async function getAllReminderLogs(): Promise<ServerReminderLog[]> {
   const supabase = getSupabaseServer();
@@ -950,7 +1183,11 @@ export async function getAllReminderLogs(): Promise<ServerReminderLog[]> {
     try {
       const { data, error } = await supabase.from('reminder_logs').select('*').order('created_at', { ascending: false });
       if (!error && Array.isArray(data)) {
-        return data as ServerReminderLog[];
+        const dbKeys = new Set(data.map((l: any) => `${l.registration_id}:${l.reminder_type}`));
+        const extraMem = memoryReminderLogs.filter(
+          (m) => !dbKeys.has(`${m.registration_id}:${m.reminder_type}`)
+        );
+        return [...(data as ServerReminderLog[]), ...extraMem];
       }
     } catch (err) {
       console.warn('[Supabase] Error fetching reminder logs:', err);

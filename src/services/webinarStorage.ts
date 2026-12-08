@@ -7,7 +7,6 @@ import {
   composeStructuredDescription,
 } from '../utils/webinarContent';
 import { parseWebinarPrice } from '../utils/webinarPricing';
-import { parseWebinarPrice } from '../utils/webinarPricing';
 
 /**
  * CBM ACADEMY WEBINAR STORAGE

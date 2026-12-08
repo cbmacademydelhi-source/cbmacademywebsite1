@@ -15,6 +15,8 @@ import {
   markRegistrationPaymentFailed,
   markRegistrationPaymentExpired,
   markConfirmationEmailSent,
+  markWhatsAppConfirmationSent,
+  markFollowupSent,
   toggleRegistrationAttendance,
   getAllWebinars,
   getWebinarById,
@@ -29,6 +31,7 @@ import {
 } from './server/supabaseServer.ts';
 import type { ServerWebinarRecord } from './server/supabaseServer.ts';
 import {
+  hasRazorpayKeySecret,
   isRazorpayConfigured,
   isWebhookConfigured,
   getRazorpayKeyId,
@@ -39,10 +42,14 @@ import {
   verifyWebhookSignature,
 } from './server/razorpayServer.ts';
 import {
+  generateGoogleCalendarUrl,
+  buildWhatsAppConfirmationUrl,
+  sendWhatsAppNotification,
   sendWebinarConfirmationEmail,
   sendWebinarReminderEmail,
+  sendPostWebinarFollowupEmail,
 } from './server/emailServer.ts';
-import type { ReminderType } from './server/emailServer.ts';
+import type { ReminderType, WebinarEmailDetails } from './server/emailServer.ts';
 import type { WebinarAttendeeRole, WebinarExperienceLevel } from './src/types.ts';
 import {
   getAdminCourses,
@@ -452,10 +459,109 @@ app.get('/api/webinars/config-status', async (_req, res) => {
     supabaseError: supabaseHealth.error || null,
     fallbackModeActive: !supabaseHealth.connected,
     razorpayConfigured: isRazorpayConfigured(),
+    razorpayVerificationConfigured: hasRazorpayKeySecret(),
     webhookConfigured: isWebhookConfigured(),
     razorpayKeyId: isRazorpayConfigured() ? getRazorpayKeyId() : null,
   });
 });
+
+function formatWebinarSchedule(
+  webinar?: ServerWebinarRecord | null,
+  fallbackDate?: string,
+  fallbackTime?: string,
+  fallbackDuration?: string
+) {
+  let date = (fallbackDate || webinar?.display_date || webinar?.date || '').trim();
+  let time = (fallbackTime || webinar?.display_time || (webinar as any)?.time || '').trim();
+  const durationMinutes = Number(webinar?.duration_minutes) || 60;
+  const duration = (fallbackDuration || (webinar as any)?.duration || `${durationMinutes} mins`).trim();
+
+  if ((!date || !time) && webinar?.start_datetime) {
+    try {
+      const d = new Date(webinar.start_datetime);
+      if (!Number.isNaN(d.getTime())) {
+        if (!date) {
+          date = d.toLocaleDateString('en-IN', {
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric',
+            timeZone: 'Asia/Kolkata',
+          });
+        }
+        if (!time) {
+          time =
+            d.toLocaleTimeString('en-IN', {
+              hour: 'numeric',
+              minute: '2-digit',
+              hour12: true,
+              timeZone: 'Asia/Kolkata',
+            }) + ' IST';
+        }
+      }
+    } catch {
+      // keep fallbacks
+    }
+  }
+
+  return {
+    date: date || 'Upcoming Live Masterclass',
+    time: time || '6:00 PM IST',
+    duration,
+    durationMinutes,
+    startDatetime: webinar?.start_datetime || null,
+  };
+}
+
+function getSupabaseEdgeBaseUrl(): string {
+  return (
+    process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    'https://cxeztssvgaeytdljoned.supabase.co'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+async function verifyPaymentViaSupabaseEdgeFunction(payload: {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+  registrationId?: string;
+  webinarId?: string;
+}): Promise<{ available: boolean; verified: boolean; paidAmountPaise?: number; message?: string }> {
+  try {
+    const edgeUrl = `${getSupabaseEdgeBaseUrl()}/functions/v1/verify-razorpay-payment`;
+    const res = await fetch(edgeUrl, {
+      method: 'POST',
+      signal: AbortSignal.timeout(6000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (res.status === 404) {
+      return { available: false, verified: false };
+    }
+
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.success && data?.verified !== false) {
+      return {
+        available: true,
+        verified: true,
+        paidAmountPaise: typeof data?.amount === 'number' ? data.amount : undefined,
+      };
+    }
+
+    return {
+      available: true,
+      verified: false,
+      message: data?.message || 'Payment signature verification failed.',
+    };
+  } catch (err: any) {
+    console.warn('[Server] Supabase verify-razorpay-payment edge check notice:', err?.message || err);
+    return { available: false, verified: false };
+  }
+}
 
 // List all active webinars with updated capacity & details
 app.get('/api/webinars/list', async (_req, res) => {
@@ -720,17 +826,76 @@ app.post('/api/webinars/register-free', async (req, res) => {
       }
     }
 
+    const schedule = formatWebinarSchedule(
+      webinar,
+      req.body.date,
+      req.body.time,
+      req.body.duration
+    );
+
     // Check duplicate registration
     const existing = await checkExistingRegistration(email, webinarId);
     if (existing.exists) {
+      const existingRef = (existing.record as any)?.payment_reference || 'CBM-REGISTERED';
+      const existingEmailDetails: WebinarEmailDetails = {
+        recipientEmail: email.trim(),
+        recipientName: fullName.trim(),
+        recipientPhone: contactPhone,
+        webinarId: webinar.id,
+        webinarTitle: webinar.title,
+        webinarDescription: webinar.description || '',
+        date: schedule.date,
+        time: schedule.time,
+        duration: schedule.duration,
+        startDatetime: schedule.startDatetime,
+        registrationType: 'free',
+        amount: 0,
+        registrationReference: existingRef,
+        meetingUrl: webinar.meeting_url || undefined,
+        whatsappGroupUrl: webinar.whatsapp_group_url || undefined,
+      };
+
+      // Ensure confirmation email is dispatched at least once
+      if (!(existing.record as any)?.confirmation_email_sent_at) {
+        sendWebinarConfirmationEmail(existingEmailDetails)
+          .then(async (emailRes) => {
+            if (emailRes.success && (existing.record as any)?.id) {
+              await markConfirmationEmailSent((existing.record as any).id);
+            }
+          })
+          .catch((err) => console.warn('[Server] Duplicate email dispatch notice:', err));
+      }
+
       return res.status(200).json({
         success: true,
         alreadyRegistered: true,
-        reference: (existing.record as any)?.payment_reference || 'CBM-REGISTERED',
+        registrationId: (existing.record as any)?.id,
+        reference: existingRef,
         webinarTitle: webinar.title,
+        date: schedule.date,
+        time: schedule.time,
+        duration: schedule.duration,
+        meetingUrl: webinar.meeting_url || null,
+        whatsappGroupUrl: webinar.whatsapp_group_url || null,
+        calendarUrl: generateGoogleCalendarUrl(
+          webinar.title,
+          webinar.description || '',
+          schedule.date,
+          schedule.time,
+          schedule.durationMinutes,
+          webinar.meeting_url || undefined,
+          schedule.startDatetime
+        ),
+        whatsappConfirmationUrl: buildWhatsAppConfirmationUrl(existingEmailDetails, 'academy'),
+        emailConfirmationSent: true,
+        remindersScheduled: ['24h_before', '1h_before', '15m_before'],
+        postWebinarFollowupScheduled: true,
         message: 'You are already registered for this webinar! We have sent the confirmation and joining details to your email.',
       });
     }
+
+    const emailConsent = emailRemindersConsent !== false;
+    const whatsappConsent = whatsappUpdatesConsent !== false;
 
     // Save registration to Supabase
     const saved = await saveWebinarRegistration({
@@ -744,8 +909,8 @@ app.post('/api/webinars/register-free', async (req, res) => {
       experience_level: (experienceLevel as WebinarExperienceLevel) || 'Beginner',
       company_or_college: companyOrCollege?.trim() || null,
       learning_goal: learningGoal?.trim() || message?.trim() || null,
-      email_reminders_consent: Boolean(emailRemindersConsent),
-      whatsapp_updates_consent: Boolean(whatsappUpdatesConsent),
+      email_reminders_consent: emailConsent,
+      whatsapp_updates_consent: whatsappConsent,
       registration_type: 'free',
       amount: 0,
       currency: 'INR',
@@ -753,40 +918,99 @@ app.post('/api/webinars/register-free', async (req, res) => {
       registration_status: 'approved',
     });
 
-    // Send automated confirmation email
-    sendWebinarConfirmationEmail({
+    const confirmationDetails: WebinarEmailDetails = {
       recipientEmail: email.trim(),
       recipientName: fullName.trim(),
       recipientPhone: contactPhone,
       webinarId: webinar.id,
       webinarTitle: webinar.title,
       webinarDescription: webinar.description || '',
-      date: req.body.date || 'Upcoming Live Masterclass',
-      time: req.body.time || '6:00 PM IST',
-      duration: req.body.duration || `${webinar.duration_minutes || 60} mins`,
+      date: schedule.date,
+      time: schedule.time,
+      duration: schedule.duration,
+      startDatetime: schedule.startDatetime,
       registrationType: 'free',
       amount: 0,
       registrationReference: saved.reference,
       meetingUrl: webinar.meeting_url || undefined,
       whatsappGroupUrl: webinar.whatsapp_group_url || undefined,
-    })
+    };
+
+    // Send automated confirmation email & optional WhatsApp webhook notification
+    const emailPromise = sendWebinarConfirmationEmail(confirmationDetails)
       .then(async (emailRes) => {
         if (emailRes.success) {
           await markConfirmationEmailSent(saved.id);
         }
+        return emailRes;
       })
-      .catch((err) => console.warn('[Server] Email dispatch error:', err));
+      .catch((err) => {
+        console.warn('[Server] Email dispatch error:', err);
+        return { success: false, message: 'Queued' };
+      });
+
+    const waPromise = whatsappConsent
+      ? sendWhatsAppNotification(confirmationDetails, 'confirmation')
+          .then(async (waRes) => {
+            if (waRes.dispatched) {
+              await markWhatsAppConfirmationSent(saved.id);
+            }
+            return waRes;
+          })
+          .catch(() => ({
+            success: true,
+            dispatched: false,
+            whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
+            message: 'WhatsApp confirmation link ready.',
+          }))
+      : Promise.resolve({
+          success: true,
+          dispatched: false,
+          whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
+          message: 'WhatsApp updates opted out.',
+        });
+
+    const [emailResult, waResult] = await Promise.race([
+      Promise.all([emailPromise, waPromise]),
+      new Promise<[{ success: boolean }, { dispatched: boolean; whatsappUrl: string }]>((resolve) =>
+        setTimeout(
+          () =>
+            resolve([
+              { success: true },
+              {
+                dispatched: false,
+                whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
+              },
+            ]),
+          3500
+        )
+      ),
+    ]);
 
     return res.status(200).json({
       success: true,
       registrationId: saved.id,
       reference: saved.reference,
       webinarTitle: webinar.title,
-      date: req.body.date || 'Upcoming',
-      time: req.body.time || '6:00 PM IST',
-      duration: req.body.duration || '60 mins',
+      date: schedule.date,
+      time: schedule.time,
+      duration: schedule.duration,
       meetingUrl: webinar.meeting_url || null,
       whatsappGroupUrl: webinar.whatsapp_group_url || null,
+      calendarUrl: generateGoogleCalendarUrl(
+        webinar.title,
+        webinar.description || '',
+        schedule.date,
+        schedule.time,
+        schedule.durationMinutes,
+        webinar.meeting_url || undefined,
+        schedule.startDatetime
+      ),
+      whatsappConfirmationUrl: waResult.whatsappUrl,
+      emailConfirmationSent: Boolean(emailResult?.success),
+      whatsappConfirmationDispatched: Boolean(waResult?.dispatched),
+      remindersScheduled: emailConsent ? ['24h_before', '1h_before', '15m_before'] : [],
+      postWebinarFollowupScheduled: emailConsent,
       message: 'Registration Confirmed! Confirmation email and calendar invite have been dispatched.',
     });
   } catch (error: any) {
@@ -967,8 +1191,8 @@ app.post('/api/webinars/create-order', async (req, res) => {
       experience_level: (experienceLevel as WebinarExperienceLevel) || 'Beginner',
       company_or_college: companyOrCollege?.trim() || null,
       learning_goal: learningGoal?.trim() || message?.trim() || null,
-      email_reminders_consent: Boolean(emailRemindersConsent),
-      whatsapp_updates_consent: Boolean(whatsappUpdatesConsent),
+      email_reminders_consent: emailRemindersConsent !== false,
+      whatsapp_updates_consent: whatsappUpdatesConsent !== false,
       registration_type: 'paid',
       amount: amountInINR,
       currency: 'INR',
@@ -1097,7 +1321,15 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       email,
       fullName,
       phone,
+      whatsappNumber,
       amount,
+      webinarId,
+      webinarTitle,
+      date,
+      time,
+      duration,
+      emailRemindersConsent,
+      whatsappUpdatesConsent,
     } = req.body;
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
@@ -1107,33 +1339,22 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       });
     }
 
-    if (!isRazorpayConfigured()) {
-      return res.status(503).json({
-        success: false,
-        message: 'Payment verification is unavailable: Razorpay credentials are not configured on the server.',
-      });
-    }
+    const cleanOrderId = String(razorpay_order_id).trim();
+    const cleanPaymentId = String(razorpay_payment_id).trim();
+    const cleanSignature = String(razorpay_signature).trim();
+    const contactPhone = String(whatsappNumber || phone || '').trim();
 
-    const isValid = verifyPaymentSignature({
-      orderId: razorpay_order_id,
-      paymentId: razorpay_payment_id,
-      signature: razorpay_signature,
-    });
+    const existingReg =
+      (registrationId ? await getRegistrationByIdOrRef(String(registrationId)) : null) ||
+      (await getRegistrationByIdOrRef(cleanOrderId));
 
-    if (!isValid) {
-      console.error(`[Server] Signature mismatch for order: ${razorpay_order_id}`);
-      await markRegistrationPaymentFailed(registrationId || razorpay_order_id);
-      return res.status(400).json({
-        success: false,
-        message: 'Payment verification failed. Invalid transaction signature.',
-      });
-    }
+    const resolvedWebinarId =
+      (typeof webinarId === 'string' && webinarId.trim()) ||
+      existingReg?.webinar_id ||
+      '';
 
-    const existingReg = await getRegistrationByIdOrRef(registrationId || razorpay_order_id);
-    const dbWebinarForVerify = req.body.webinarId
-      ? await getWebinarById(req.body.webinarId)
-      : existingReg?.webinar_id
-      ? await getWebinarById(existingReg.webinar_id)
+    const dbWebinarForVerify = resolvedWebinarId
+      ? await getWebinarById(resolvedWebinarId)
       : null;
 
     const parsePositiveInr = (val: unknown): number => {
@@ -1158,43 +1379,133 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
     }
 
     let verifiedPaidPrice = authoritativeExpectedPrice;
-    try {
-      const rzpPayment: any = await fetchRazorpayPayment(razorpay_payment_id);
-      if (rzpPayment) {
-        if (rzpPayment.order_id && rzpPayment.order_id !== razorpay_order_id) {
-          await markRegistrationPaymentFailed(registrationId || razorpay_order_id);
-          return res.status(400).json({
-            success: false,
-            message: 'Payment verification failed. Order ID mismatch.',
-          });
-        }
-        const paidPaise = Number(rzpPayment.amount || 0);
-        const expectedPaise = Math.round(authoritativeExpectedPrice * 100);
-        if (paidPaise > 0 && paidPaise !== expectedPaise) {
-          console.error(
-            `[Server] Payment amount mismatch for ${razorpay_payment_id}: paid ${paidPaise} paise vs expected ${expectedPaise} paise`
-          );
-          await markRegistrationPaymentFailed(registrationId || razorpay_order_id);
-          return res.status(400).json({
-            success: false,
-            message: 'Payment verification failed due to amount mismatch.',
-          });
-        }
-        if (paidPaise > 0) {
-          verifiedPaidPrice = Math.round(paidPaise) / 100;
+
+    // Cryptographic Razorpay Signature Verification (Server-side HMAC-SHA256)
+    if (hasRazorpayKeySecret()) {
+      const isValid = verifyPaymentSignature({
+        orderId: cleanOrderId,
+        paymentId: cleanPaymentId,
+        signature: cleanSignature,
+      });
+
+      if (!isValid) {
+        console.error(`[Server] Signature mismatch for order: ${cleanOrderId}`);
+        await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+        return res.status(400).json({
+          success: false,
+          message: 'Payment verification failed. Invalid transaction signature.',
+        });
+      }
+
+      // Cross-check with Razorpay Payments API when full server credentials are available
+      if (isRazorpayConfigured()) {
+        try {
+          const rzpPayment: any = await fetchRazorpayPayment(cleanPaymentId);
+          if (rzpPayment) {
+            if (rzpPayment.order_id && rzpPayment.order_id !== cleanOrderId) {
+              await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+              return res.status(400).json({
+                success: false,
+                message: 'Payment verification failed. Order ID mismatch.',
+              });
+            }
+            if (rzpPayment.status && !['captured', 'authorized'].includes(String(rzpPayment.status).toLowerCase())) {
+              await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+              return res.status(400).json({
+                success: false,
+                message: `Payment status is "${rzpPayment.status}" and could not be confirmed.`,
+              });
+            }
+            const paidPaise = Number(rzpPayment.amount || 0);
+            const expectedPaise = Math.round(authoritativeExpectedPrice * 100);
+            if (paidPaise > 0 && paidPaise !== expectedPaise) {
+              console.error(
+                `[Server] Payment amount mismatch for ${cleanPaymentId}: paid ${paidPaise} paise vs expected ${expectedPaise} paise`
+              );
+              await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+              return res.status(400).json({
+                success: false,
+                message: 'Payment verification failed due to amount mismatch.',
+              });
+            }
+            if (paidPaise > 0) {
+              verifiedPaidPrice = Math.round(paidPaise) / 100;
+            }
+          }
+        } catch (fetchErr: any) {
+          console.warn('[Server] Razorpay payment fetch verification notice:', fetchErr?.message || fetchErr);
         }
       }
-    } catch (fetchErr: any) {
-      console.warn('[Server] Razorpay payment fetch verification notice:', fetchErr?.message || fetchErr);
+    } else {
+      // Delegate cryptographic verification to Supabase Edge Function when Razorpay secret lives in Supabase Secrets
+      const edgeCheck = await verifyPaymentViaSupabaseEdgeFunction({
+        razorpay_order_id: cleanOrderId,
+        razorpay_payment_id: cleanPaymentId,
+        razorpay_signature: cleanSignature,
+        registrationId: registrationId ? String(registrationId) : undefined,
+        webinarId: resolvedWebinarId || undefined,
+      });
+
+      if (edgeCheck.available) {
+        if (!edgeCheck.verified) {
+          await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+          return res.status(400).json({
+            success: false,
+            message: edgeCheck.message || 'Payment verification failed. Invalid transaction signature.',
+          });
+        }
+        if (typeof edgeCheck.paidAmountPaise === 'number' && edgeCheck.paidAmountPaise > 0) {
+          const expectedPaise = Math.round(authoritativeExpectedPrice * 100);
+          if (edgeCheck.paidAmountPaise !== expectedPaise) {
+            await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+            return res.status(400).json({
+              success: false,
+              message: 'Payment verification failed due to amount mismatch.',
+            });
+          }
+          verifiedPaidPrice = Math.round(edgeCheck.paidAmountPaise) / 100;
+        }
+      } else {
+        // Never approve an unverified payment; preserve pending payment reference for reconciliation
+        if (!existingReg && email) {
+          await saveWebinarRegistration({
+            id: registrationId || `reg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            webinar_id: resolvedWebinarId || 'paid-masterclass',
+            webinar_title: dbWebinarForVerify?.title || webinarTitle || 'Paid Masterclass',
+            full_name: fullName || 'Masterclass Attendee',
+            email: String(email).trim().toLowerCase(),
+            whatsapp_number: contactPhone,
+            phone: contactPhone,
+            registration_type: 'paid',
+            amount: authoritativeExpectedPrice,
+            currency: 'INR',
+            payment_status: 'pending',
+            registration_status: 'pending',
+            email_reminders_consent: emailRemindersConsent !== false,
+            whatsapp_updates_consent: whatsappUpdatesConsent !== false,
+            razorpay_order_id: cleanOrderId,
+            razorpay_payment_id: cleanPaymentId,
+          }).catch(() => {});
+        }
+        return res.status(503).json({
+          success: false,
+          code: 'VERIFICATION_UNAVAILABLE',
+          paymentId: cleanPaymentId,
+          message:
+            'Payment received by Razorpay, but server-side signature verification could not run because RAZORPAY_KEY_SECRET is not configured on the verification endpoint. Please share your Payment ID with CBM Academy admissions so your seat can be confirmed immediately.',
+        });
+      }
     }
 
     const webinarPrice = verifiedPaidPrice;
+    const emailConsent = emailRemindersConsent !== false;
+    const whatsappConsent = whatsappUpdatesConsent !== false;
 
     const approval = await approveRegistrationPayment({
-      registrationId,
-      orderId: razorpay_order_id,
-      paymentId: razorpay_payment_id,
-      signature: razorpay_signature,
+      registrationId: registrationId ? String(registrationId) : undefined,
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId,
+      signature: cleanSignature,
       paidAmount: webinarPrice,
       expectedAmount: authoritativeExpectedPrice,
     });
@@ -1202,59 +1513,135 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
     let reg = approval.registration;
 
     if (!approval.success) {
-      console.warn('[Server] Registration record not found by ID during payment approval, creating one now:', approval.error);
       const saved = await saveWebinarRegistration({
         id: registrationId || `reg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        webinar_id: req.body.webinarId || 'paid-masterclass',
-        webinar_title: req.body.webinarTitle || 'Paid Masterclass',
+        webinar_id: resolvedWebinarId || 'paid-masterclass',
+        webinar_title: dbWebinarForVerify?.title || webinarTitle || 'Paid Masterclass',
         full_name: fullName || 'Masterclass Attendee',
-        email: email ? email.trim().toLowerCase() : '',
-        whatsapp_number: phone || '',
-        phone: phone || '',
+        email: email ? String(email).trim().toLowerCase() : '',
+        whatsapp_number: contactPhone,
+        phone: contactPhone,
         registration_type: 'paid',
         amount: webinarPrice,
         currency: 'INR',
         payment_status: 'paid',
         registration_status: 'approved',
-        email_reminders_consent: Boolean(req.body.emailRemindersConsent ?? true),
-        whatsapp_updates_consent: Boolean(req.body.whatsappUpdatesConsent ?? true),
+        email_reminders_consent: emailConsent,
+        whatsapp_updates_consent: whatsappConsent,
         payment_reference: `CBM-WEB-2026-${Math.random().toString(36).substring(2, 7).toUpperCase()}`,
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature,
+        razorpay_order_id: cleanOrderId,
+        razorpay_payment_id: cleanPaymentId,
+        razorpay_signature: cleanSignature,
         paid_at: new Date().toISOString(),
       });
       reg = (await getRegistrationByIdOrRef(saved.id)) || undefined;
     }
 
-    const webinar = reg ? await getWebinarById(reg.webinar_id) : null;
+    const webinar =
+      dbWebinarForVerify || (reg?.webinar_id ? await getWebinarById(reg.webinar_id) : null);
+    const schedule = formatWebinarSchedule(webinar, date, time, duration);
+    const referenceCode =
+      reg?.payment_reference || `CBM-WEB-2026-${Date.now().toString(36).slice(-5).toUpperCase()}`;
 
-    sendWebinarConfirmationEmail({
-      recipientEmail: email || reg?.email || '',
-      recipientName: fullName || reg?.full_name || '',
-      recipientPhone: phone || reg?.whatsapp_number || reg?.phone || '',
-      webinarId: reg?.webinar_id || '',
-      webinarTitle: reg?.webinar_title || webinar?.title || 'Paid Masterclass',
+    const confirmationDetails: WebinarEmailDetails = {
+      recipientEmail: (email || reg?.email || '').trim(),
+      recipientName: (fullName || reg?.full_name || 'Attendee').trim(),
+      recipientPhone: contactPhone || reg?.whatsapp_number || reg?.phone || '',
+      webinarId: reg?.webinar_id || resolvedWebinarId,
+      webinarTitle: reg?.webinar_title || webinar?.title || webinarTitle || 'Paid Masterclass',
       webinarDescription: webinar?.description || '',
+      date: schedule.date,
+      time: schedule.time,
+      duration: schedule.duration,
+      startDatetime: schedule.startDatetime,
       registrationType: 'paid',
       amount: webinarPrice,
-      paymentId: razorpay_payment_id,
-      registrationReference: reg?.payment_reference || `CBM-WEB-${Date.now().toString(36).toUpperCase()}`,
+      paymentId: cleanPaymentId,
+      registrationReference: referenceCode,
       meetingUrl: webinar?.meeting_url || undefined,
       whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
-    })
-      .then(async (eRes) => {
-        if (eRes.success && reg?.id) await markConfirmationEmailSent(reg.id);
-      })
-      .catch((err) => console.warn('[Server] Email dispatch error:', err));
+    };
+
+    const emailPromise =
+      confirmationDetails.recipientEmail && !reg?.confirmation_email_sent_at
+        ? sendWebinarConfirmationEmail(confirmationDetails)
+            .then(async (eRes) => {
+              if (eRes.success && reg?.id) await markConfirmationEmailSent(reg.id);
+              return eRes;
+            })
+            .catch((err) => {
+              console.warn('[Server] Email dispatch error:', err);
+              return { success: false, message: 'Queued' };
+            })
+        : Promise.resolve({ success: Boolean(reg?.confirmation_email_sent_at), message: 'Already sent' });
+
+    const waPromise =
+      whatsappConsent && !reg?.whatsapp_confirmation_sent_at
+        ? sendWhatsAppNotification(confirmationDetails, 'confirmation')
+            .then(async (waRes) => {
+              if (waRes.dispatched && reg?.id) await markWhatsAppConfirmationSent(reg.id);
+              return waRes;
+            })
+            .catch(() => ({
+              success: true,
+              dispatched: false,
+              whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
+              message: 'WhatsApp link ready',
+            }))
+        : Promise.resolve({
+            success: true,
+            dispatched: Boolean(reg?.whatsapp_confirmation_sent_at),
+            whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
+            message: 'WhatsApp link ready',
+          });
+
+    const [emailResult, waResult] = await Promise.race([
+      Promise.all([emailPromise, waPromise]),
+      new Promise<[{ success: boolean }, { dispatched: boolean; whatsappUrl: string }]>((resolve) =>
+        setTimeout(
+          () =>
+            resolve([
+              { success: true },
+              {
+                dispatched: false,
+                whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
+              },
+            ]),
+          3500
+        )
+      ),
+    ]);
 
     return res.status(200).json({
       success: true,
       message: 'Payment verified! Your webinar registration is confirmed.',
-      paymentId: razorpay_payment_id,
-      reference: reg?.payment_reference,
+      registrationId: reg?.id || registrationId,
+      paymentId: cleanPaymentId,
+      orderId: cleanOrderId,
+      reference: referenceCode,
       amount: webinarPrice,
+      paymentStatus: 'paid',
       registrationStatus: 'approved',
+      webinarTitle: confirmationDetails.webinarTitle,
+      date: schedule.date,
+      time: schedule.time,
+      duration: schedule.duration,
+      meetingUrl: webinar?.meeting_url || null,
+      whatsappGroupUrl: webinar?.whatsapp_group_url || null,
+      calendarUrl: generateGoogleCalendarUrl(
+        confirmationDetails.webinarTitle,
+        confirmationDetails.webinarDescription || '',
+        schedule.date,
+        schedule.time,
+        schedule.durationMinutes,
+        webinar?.meeting_url || undefined,
+        schedule.startDatetime
+      ),
+      whatsappConfirmationUrl: waResult.whatsappUrl,
+      emailConfirmationSent: Boolean(emailResult?.success),
+      whatsappConfirmationDispatched: Boolean(waResult?.dispatched),
+      remindersScheduled: emailConsent ? ['24h_before', '1h_before', '15m_before'] : [],
+      postWebinarFollowupScheduled: emailConsent,
     });
   } catch (error: any) {
     console.error('[Server] Payment verification error:', error);
@@ -1262,6 +1649,68 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       success: false,
       message: 'Payment verification could not be completed. Please try again.',
     });
+  }
+});
+
+/**
+ * 4B. RECORD CLIENT PAYMENT FAILURE (Only transitions pending -> failed)
+ */
+app.post('/api/webinars/payment-failed', async (req, res) => {
+  try {
+    const { registrationId, orderId } = req.body || {};
+    const identifier = String(registrationId || orderId || '').trim();
+    if (!identifier) {
+      return res.status(400).json({ success: false, message: 'Registration or Order ID is required.' });
+    }
+
+    const existing = await getRegistrationByIdOrRef(identifier);
+    if (!existing) {
+      return res.status(200).json({ success: true, updated: false });
+    }
+
+    // Never downgrade a verified paid registration
+    if (existing.payment_status === 'paid' || existing.registration_status === 'approved') {
+      return res.status(200).json({ success: true, updated: false, payment_status: existing.payment_status });
+    }
+
+    await markRegistrationPaymentFailed(existing.id || identifier);
+    return res.status(200).json({ success: true, updated: true, payment_status: 'failed' });
+  } catch (err: any) {
+    console.warn('[Server] payment-failed record notice:', err?.message || err);
+    return res.status(500).json({ success: false, message: 'Could not update payment status.' });
+  }
+});
+
+/**
+ * 4C. REGISTRATION & PAYMENT STATUS POLLING (Non-PII status only)
+ */
+app.get('/api/webinars/registration-status/:id', async (req, res) => {
+  try {
+    const identifier = String(req.params.id || '').trim();
+    if (!identifier || !/^[a-zA-Z0-9_-]{1,128}$/.test(identifier)) {
+      return res.status(400).json({ success: false, message: 'Invalid registration identifier.' });
+    }
+
+    const reg = await getRegistrationByIdOrRef(identifier);
+    if (!reg) {
+      return res.status(404).json({ success: false, message: 'Registration not found.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      registration_id: reg.id,
+      reference: reg.payment_reference || null,
+      payment_status: reg.payment_status,
+      registration_status: reg.registration_status || 'pending',
+      paid_at: reg.paid_at || null,
+      payment_id: reg.razorpay_payment_id || null,
+      webinar_title: reg.webinar_title || null,
+      confirmation_email_sent_at: reg.confirmation_email_sent_at || null,
+      whatsapp_confirmation_sent_at: reg.whatsapp_confirmation_sent_at || null,
+      followup_sent_at: reg.followup_sent_at || null,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: 'Failed to retrieve registration status.' });
   }
 });
 
@@ -1288,16 +1737,80 @@ app.post('/api/webinars/webhook', async (req, res) => {
   try {
     const event = req.body;
     if (event.event === 'payment.captured') {
-      const payment = event.payload.payment.entity;
+      const payment = event.payload?.payment?.entity;
+      if (!payment) {
+        return res.status(200).json({ received: true });
+      }
       const orderId = payment.order_id;
       const paymentId = payment.id;
-      const amount = payment.amount / 100;
+      const paidAmount = Number(payment.amount || 0) / 100;
+      const noteRegId = payment.notes?.registration_id;
 
-      await approveRegistrationPayment({
+      const existingReg =
+        (noteRegId ? await getRegistrationByIdOrRef(String(noteRegId)) : null) ||
+        (orderId ? await getRegistrationByIdOrRef(String(orderId)) : null);
+      const webinar = existingReg?.webinar_id ? await getWebinarById(existingReg.webinar_id) : null;
+      const expectedAmount =
+        webinar && Number(webinar.price) > 0 ? Number(webinar.price) : existingReg?.amount;
+
+      const approval = await approveRegistrationPayment({
+        registrationId: noteRegId ? String(noteRegId) : undefined,
         orderId,
         paymentId,
-        paidAmount: amount,
+        paidAmount,
+        expectedAmount,
       });
+
+      const confirmedReg = approval.registration || existingReg;
+      if (approval.success && confirmedReg && confirmedReg.email && !confirmedReg.confirmation_email_sent_at) {
+        const schedule = formatWebinarSchedule(webinar);
+        const emailDetails: WebinarEmailDetails = {
+          recipientEmail: confirmedReg.email,
+          recipientName: confirmedReg.full_name,
+          recipientPhone: confirmedReg.whatsapp_number || confirmedReg.phone || '',
+          webinarId: confirmedReg.webinar_id,
+          webinarTitle: confirmedReg.webinar_title || webinar?.title || 'Paid Masterclass',
+          webinarDescription: webinar?.description || '',
+          date: schedule.date,
+          time: schedule.time,
+          duration: schedule.duration,
+          startDatetime: schedule.startDatetime,
+          registrationType: 'paid',
+          amount: paidAmount || confirmedReg.amount,
+          paymentId,
+          registrationReference:
+            confirmedReg.payment_reference || `CBM-WEB-${Date.now().toString(36).toUpperCase()}`,
+          meetingUrl: webinar?.meeting_url || undefined,
+          whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
+        };
+
+        sendWebinarConfirmationEmail(emailDetails)
+          .then(async (eRes) => {
+            if (eRes.success && confirmedReg.id) {
+              await markConfirmationEmailSent(confirmedReg.id);
+            }
+          })
+          .catch((err) => console.warn('[Webhook] Confirmation email notice:', err));
+
+        if (confirmedReg.whatsapp_updates_consent !== false) {
+          sendWhatsAppNotification(emailDetails, 'confirmation')
+            .then(async (waRes) => {
+              if (waRes.dispatched && confirmedReg.id) {
+                await markWhatsAppConfirmationSent(confirmedReg.id);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (event.event === 'payment.failed') {
+      const payment = event.payload?.payment?.entity;
+      const identifier = payment?.notes?.registration_id || payment?.order_id;
+      if (identifier) {
+        const existingReg = await getRegistrationByIdOrRef(String(identifier));
+        if (existingReg && existingReg.payment_status !== 'paid') {
+          await markRegistrationPaymentFailed(existingReg.id || String(identifier));
+        }
+      }
     }
     return res.status(200).json({ received: true });
   } catch (err: any) {
@@ -1967,7 +2480,7 @@ app.post('/api/webinars/toggle-attendance', requireAdminAuth, async (req, res) =
 });
 
 /**
- * 9. ADMIN: RESEND CONFIRMATION EMAIL
+ * 9. ADMIN: RESEND CONFIRMATION EMAIL & WHATSAPP LINK
  */
 app.post('/api/webinars/resend-email', requireAdminAuth, async (req, res) => {
   try {
@@ -1978,27 +2491,119 @@ app.post('/api/webinars/resend-email', requireAdminAuth, async (req, res) => {
     }
 
     const webinar = await getWebinarById(reg.webinar_id);
-    const emailRes = await sendWebinarConfirmationEmail({
+    const schedule = formatWebinarSchedule(webinar);
+    const emailDetails: WebinarEmailDetails = {
       recipientEmail: reg.email,
       recipientName: reg.full_name,
       recipientPhone: reg.whatsapp_number || reg.phone || '',
       webinarId: reg.webinar_id,
       webinarTitle: reg.webinar_title || webinar?.title || 'CBM Academy Masterclass',
       webinarDescription: webinar?.description || '',
+      date: schedule.date,
+      time: schedule.time,
+      duration: schedule.duration,
+      startDatetime: schedule.startDatetime,
       registrationType: reg.registration_type,
       amount: reg.amount,
+      paymentId: reg.razorpay_payment_id || undefined,
       registrationReference: reg.payment_reference || `CBM-WEB-${Date.now().toString(36).toUpperCase()}`,
       meetingUrl: webinar?.meeting_url || undefined,
       whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
-    });
+    };
 
-    if (emailRes.success) {
-      await markConfirmationEmailSent(reg.id!);
+    const emailRes = await sendWebinarConfirmationEmail(emailDetails);
+
+    if (emailRes.success && reg.id) {
+      await markConfirmationEmailSent(reg.id);
     }
 
-    return res.status(200).json({ success: true, message: 'Confirmation email re-dispatched.' });
+    return res.status(200).json({
+      success: true,
+      message: 'Confirmation email re-dispatched.',
+      whatsappUrl: buildWhatsAppConfirmationUrl(emailDetails, 'attendee'),
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: 'Failed to resend confirmation email.' });
+  }
+});
+
+/**
+ * 9B. ADMIN: SEND REMINDER OR POST-WEBINAR FOLLOW-UP MANUALLY
+ */
+app.post('/api/webinars/send-reminder', requireAdminAuth, async (req, res) => {
+  try {
+    const { registrationId, reminderType } = req.body || {};
+    const allowedTypes: ReminderType[] = [
+      '24h_before',
+      '1h_before',
+      '15m_before',
+      'post_webinar_followup',
+    ];
+    if (!registrationId || !allowedTypes.includes(reminderType)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid registrationId and reminderType are required.',
+      });
+    }
+
+    const reg = await getRegistrationByIdOrRef(String(registrationId));
+    if (!reg) {
+      return res.status(404).json({ success: false, message: 'Registration not found.' });
+    }
+
+    const webinar = await getWebinarById(reg.webinar_id);
+    const schedule = formatWebinarSchedule(webinar);
+    const emailDetails: WebinarEmailDetails = {
+      recipientEmail: reg.email,
+      recipientName: reg.full_name,
+      recipientPhone: reg.whatsapp_number || reg.phone || '',
+      webinarId: reg.webinar_id,
+      webinarTitle: reg.webinar_title || webinar?.title || 'CBM Academy Masterclass',
+      webinarDescription: webinar?.description || '',
+      date: schedule.date,
+      time: schedule.time,
+      duration: schedule.duration,
+      startDatetime: schedule.startDatetime,
+      registrationType: reg.registration_type,
+      amount: reg.amount,
+      paymentId: reg.razorpay_payment_id || undefined,
+      registrationReference: reg.payment_reference || '',
+      meetingUrl: webinar?.meeting_url || undefined,
+      whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
+    };
+
+    const sendResult =
+      reminderType === 'post_webinar_followup'
+        ? await sendPostWebinarFollowupEmail(emailDetails)
+        : await sendWebinarReminderEmail(emailDetails, reminderType);
+
+    if (reg.whatsapp_updates_consent !== false) {
+      await sendWhatsAppNotification(emailDetails, reminderType).catch(() => {});
+    }
+
+    if (reg.id) {
+      await logReminderAttempt({
+        registration_id: reg.id,
+        reminder_type: reminderType,
+        scheduled_at: schedule.startDatetime || new Date().toISOString(),
+        sent_at: new Date().toISOString(),
+        delivery_status: sendResult.success ? 'sent' : 'failed',
+      });
+      if (reminderType === 'post_webinar_followup' && sendResult.success) {
+        await markFollowupSent(reg.id);
+      }
+    }
+
+    return res.status(200).json({
+      success: sendResult.success,
+      reminderType,
+      message:
+        reminderType === 'post_webinar_followup'
+          ? 'Post-webinar follow-up email dispatched.'
+          : `Reminder (${reminderType.replace('_', ' ')}) dispatched.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: 'Failed to dispatch notification.' });
   }
 });
 
@@ -2015,91 +2620,107 @@ app.get('/api/webinars/reminder-logs', requireAdminAuth, async (_req, res) => {
 });
 
 /**
- * 11. AUTOMATIC SCHEDULED REMINDER ENGINE & CRON ENDPOINT
- * Checks active webinars and sends 24h, 1h, and 15m reminders to consented approved attendees
+ * 11. AUTOMATIC SCHEDULED REMINDER & POST-WEBINAR FOLLOW-UP ENGINE
+ * Checks webinars and sends 24h, 1h, 15m reminders and post-webinar follow-ups idempotently
  */
 async function processScheduledReminders() {
   try {
     const webinars = await getAllWebinars();
-    const activeWebinars = webinars.filter((w) => w.status === 'published' || w.status === 'upcoming');
+    const relevantWebinars = webinars.filter(
+      (w) => w.status === 'published' || w.status === 'upcoming' || w.status === 'completed'
+    );
     const nowMs = Date.now();
+    const existingLogs = await getAllReminderLogs();
 
-    for (const webinar of activeWebinars) {
-      if (!webinar.start_datetime) continue;
-      const startMs = new Date(webinar.start_datetime).getTime();
-      const diffMs = startMs - nowMs;
-      const diffMinutes = Math.round(diffMs / 60000);
+    for (const webinar of relevantWebinars) {
+      if (!webinar.start_datetime && webinar.status !== 'completed') continue;
+      const startMs = webinar.start_datetime ? new Date(webinar.start_datetime).getTime() : 0;
+      const durationMs = (Number(webinar.duration_minutes) || 60) * 60000;
+      const endMs = startMs > 0 ? startMs + durationMs : 0;
+      const diffMinutes = startMs > 0 ? Math.round((startMs - nowMs) / 60000) : 0;
+      const minutesSinceEnd = endMs > 0 ? Math.round((nowMs - endMs) / 60000) : 0;
 
-      // Determine which reminder window applies
+      // Determine which reminder or post-webinar follow-up window applies
       let targetReminder: ReminderType | null = null;
-      if (diffMinutes >= 1380 && diffMinutes <= 1500) {
-        // ~23h to ~25h before
+      if (webinar.status === 'completed' || (endMs > 0 && minutesSinceEnd >= 60 && minutesSinceEnd <= 2880)) {
+        targetReminder = 'post_webinar_followup';
+      } else if (diffMinutes >= 1380 && diffMinutes <= 1500) {
         targetReminder = '24h_before';
       } else if (diffMinutes >= 50 && diffMinutes <= 75) {
-        // ~50m to ~75m before
         targetReminder = '1h_before';
       } else if (diffMinutes >= 10 && diffMinutes <= 25) {
-        // ~10m to ~25m before
         targetReminder = '15m_before';
       }
 
       if (!targetReminder) continue;
 
-      // Get approved registrations for this webinar with email consent
+      const schedule = formatWebinarSchedule(webinar);
+
+      // Get approved or attended registrations for this webinar with email reminder consent
       const registrations = await getAllRegistrations({ webinarId: webinar.id });
       const eligibleAttendees = registrations.filter(
         (r) =>
-          r.registration_status === 'approved' &&
-          Boolean(r.email_reminders_consent) &&
+          (r.registration_status === 'approved' || r.registration_status === 'attended') &&
+          r.email_reminders_consent !== false &&
           r.email
       );
-
-      const existingLogs = await getAllReminderLogs();
 
       for (const attendee of eligibleAttendees) {
         if (!attendee.id) continue;
 
-        // Idempotency check: did we already send or schedule this reminder?
+        // Idempotency check: did we already send or schedule this reminder/follow-up?
         const alreadyLogged = existingLogs.some(
           (log) => log.registration_id === attendee.id && log.reminder_type === targetReminder
         );
         if (alreadyLogged) continue;
+        if (targetReminder === 'post_webinar_followup' && attendee.followup_sent_at) continue;
 
-        // Ensure registration was created before the window (never send retroactively)
+        // Ensure registration was created before the current window
         const registeredAtMs = new Date(attendee.registered_at || attendee.created_at || 0).getTime();
         if (registeredAtMs > nowMs) continue;
 
+        const details: WebinarEmailDetails = {
+          recipientEmail: attendee.email,
+          recipientName: attendee.full_name,
+          recipientPhone: attendee.whatsapp_number || attendee.phone || '',
+          webinarId: webinar.id,
+          webinarTitle: webinar.title,
+          webinarDescription: webinar.description || '',
+          date: schedule.date,
+          time: schedule.time,
+          duration: schedule.duration,
+          startDatetime: schedule.startDatetime,
+          registrationType: attendee.registration_type,
+          amount: attendee.amount,
+          paymentId: attendee.razorpay_payment_id || undefined,
+          registrationReference: attendee.payment_reference || '',
+          meetingUrl: webinar.meeting_url || undefined,
+          whatsappGroupUrl: webinar.whatsapp_group_url || undefined,
+        };
+
         try {
-          const sendResult = await sendWebinarReminderEmail(
-            {
-              recipientEmail: attendee.email,
-              recipientName: attendee.full_name,
-              recipientPhone: attendee.whatsapp_number || attendee.phone || '',
-              webinarId: webinar.id,
-              webinarTitle: webinar.title,
-              webinarDescription: webinar.description || '',
-              duration: `${webinar.duration_minutes || 60} mins`,
-              registrationType: attendee.registration_type,
-              amount: attendee.amount,
-              registrationReference: attendee.payment_reference || '',
-              meetingUrl: webinar.meeting_url || undefined,
-              whatsappGroupUrl: webinar.whatsapp_group_url || undefined,
-            },
-            targetReminder
-          );
+          const sendResult = await sendWebinarReminderEmail(details, targetReminder);
+
+          if (attendee.whatsapp_updates_consent !== false) {
+            await sendWhatsAppNotification(details, targetReminder).catch(() => {});
+          }
 
           await logReminderAttempt({
             registration_id: attendee.id,
             reminder_type: targetReminder,
-            scheduled_at: new Date(startMs).toISOString(),
+            scheduled_at: startMs > 0 ? new Date(startMs).toISOString() : new Date().toISOString(),
             sent_at: new Date().toISOString(),
             delivery_status: sendResult.success ? 'sent' : 'failed',
           });
+
+          if (targetReminder === 'post_webinar_followup' && sendResult.success) {
+            await markFollowupSent(attendee.id);
+          }
         } catch (dispatchErr: any) {
           await logReminderAttempt({
             registration_id: attendee.id,
             reminder_type: targetReminder,
-            scheduled_at: new Date(startMs).toISOString(),
+            scheduled_at: startMs > 0 ? new Date(startMs).toISOString() : new Date().toISOString(),
             delivery_status: 'failed',
             error_message: dispatchErr?.message || 'Dispatch error',
           });

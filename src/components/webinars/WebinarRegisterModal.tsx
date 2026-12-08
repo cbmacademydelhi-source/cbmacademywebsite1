@@ -1,10 +1,39 @@
 import React, { useState, useEffect } from 'react';
-import { X, CheckCircle2, AlertCircle, Calendar, Clock, Loader2, Sparkles } from 'lucide-react';
+import {
+  X,
+  CheckCircle2,
+  AlertCircle,
+  Calendar,
+  Clock,
+  Loader2,
+  Sparkles,
+  Mail,
+  MessageCircle,
+  Bell,
+  Video,
+  ShieldCheck,
+  ExternalLink,
+} from 'lucide-react';
 import { Webinar } from '../../types';
 import { supabase } from '../../lib/supabase';
 import { apiFetch } from '../../utils/apiConfig';
 import { useScrollLock } from '../../utils/useScrollLock';
 import { resolveWebinarPricing, formatInrAmount } from '../../utils/webinarPricing';
+
+function getSafeHttpUrl(url?: string | null): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export interface WebinarRegisterModalProps {
   isOpen: boolean;
@@ -12,6 +41,30 @@ export interface WebinarRegisterModalProps {
   webinar?: Webinar | null;
   selectedWebinar?: Webinar | null;
   availableWebinars?: Webinar[];
+}
+
+type PaymentStage = 'idle' | 'creating_order' | 'awaiting_payment' | 'verifying_payment';
+
+interface SubmittedRegistrationData {
+  name: string;
+  email: string;
+  phone: string;
+  webinarTitle: string;
+  date: string;
+  time: string;
+  duration: string;
+  paidAmount?: number;
+  reference?: string;
+  paymentId?: string;
+  meetingUrl?: string | null;
+  whatsappGroupUrl?: string | null;
+  calendarUrl?: string | null;
+  whatsappConfirmationUrl?: string | null;
+  emailConfirmationSent?: boolean;
+  remindersScheduled?: boolean;
+  postWebinarFollowupScheduled?: boolean;
+  emailRemindersConsent?: boolean;
+  whatsappUpdatesConsent?: boolean;
 }
 
 export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
@@ -31,20 +84,14 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [emailRemindersConsent, setEmailRemindersConsent] = useState(true);
+  const [whatsappUpdatesConsent, setWhatsappUpdatesConsent] = useState(true);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [paymentStage, setPaymentStage] = useState<PaymentStage>('idle');
   const [isSuccess, setIsSuccess] = useState(false);
-  const [submittedData, setSubmittedData] = useState<{
-    name: string;
-    email: string;
-    phone: string;
-    webinarTitle: string;
-    date: string;
-    time: string;
-    duration: string;
-    paidAmount?: number;
-  } | null>(null);
+  const [submittedData, setSubmittedData] = useState<SubmittedRegistrationData | null>(null);
 
   // Reset form when modal opens or active webinar changes
   useEffect(() => {
@@ -52,9 +99,12 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
       setFullName('');
       setEmail('');
       setPhone('');
+      setEmailRemindersConsent(true);
+      setWhatsappUpdatesConsent(true);
       setErrors({});
       setServerError('');
       setIsSubmitting(false);
+      setPaymentStage('idle');
       setIsSuccess(false);
       setSubmittedData(null);
     }
@@ -118,6 +168,22 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
     return Object.keys(newErrors).length === 0;
   };
 
+  const buildFallbackWhatsAppUrl = (details: {
+    name: string;
+    reference?: string;
+    paymentId?: string;
+  }): string => {
+    const lines = [
+      `Hi CBM Academy, I just registered for "${webinarTitle}".`,
+      `Name: ${details.name}`,
+      details.reference ? `Ref: ${details.reference}` : '',
+      details.paymentId ? `Payment ID: ${details.paymentId}` : '',
+      `Schedule: ${webinarDate} at ${webinarTime}`,
+      'Please send me the joining link and session reminders on WhatsApp.',
+    ].filter(Boolean);
+    return `https://wa.me/918592882221?text=${encodeURIComponent(lines.join('\n'))}`;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
@@ -133,18 +199,18 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
     const cleanEmail = email.trim().toLowerCase();
     const cleanPhone = phone.trim();
 
-    let savedSuccessfully = false;
-    let submissionErrorMessage = '';
-
     // =========================================================================
     // 1. PAID WEBINAR FLOW (Razorpay Checkout & Server Verification)
     // =========================================================================
     if (isPaid) {
       if (priceValue <= 0 || expectedAmountInPaise <= 0) {
         setIsSubmitting(false);
+        setPaymentStage('idle');
         setServerError('Invalid webinar fee amount. Please refresh the page and try again.');
         return;
       }
+
+      setPaymentStage('creating_order');
 
       try {
         const orderPayload = {
@@ -160,6 +226,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           date: webinarDate,
           time: webinarTime,
           duration: webinarDuration,
+          emailRemindersConsent,
+          whatsappUpdatesConsent,
           type: 'paid',
         };
 
@@ -264,6 +332,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           throw new Error('Online payment gateway key is not configured. Please contact admissions.');
         }
 
+        setPaymentStage('awaiting_payment');
+
         // Step C: Open Razorpay Checkout Modal
         const options = {
           key: razorpayKey,
@@ -279,7 +349,7 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           },
           notes: {
             webinar_id: webinarId,
-            registration_id: orderData.registrationId,
+            registration_id: orderData.registrationId || '',
           },
           theme: {
             color: '#FF6B00',
@@ -287,6 +357,7 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           modal: {
             ondismiss: () => {
               setIsSubmitting(false);
+              setPaymentStage('idle');
             },
           },
           handler: async (paymentResponse: {
@@ -296,6 +367,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           }) => {
             try {
               setIsSubmitting(true);
+              setPaymentStage('verifying_payment');
+
               // Step D: Server-side payment signature verification
               const verifyRes = await apiFetch('/api/webinars/verify-payment', {
                 method: 'POST',
@@ -308,9 +381,15 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   email: cleanEmail,
                   fullName: cleanFullName,
                   phone: cleanPhone,
+                  whatsappNumber: cleanPhone,
                   amount: priceValue,
                   webinarId,
                   webinarTitle,
+                  date: webinarDate,
+                  time: webinarTime,
+                  duration: webinarDuration,
+                  emailRemindersConsent,
+                  whatsappUpdatesConsent,
                 }),
               });
 
@@ -321,17 +400,47 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   typeof verifyData.amount === 'number' && verifyData.amount > 0
                     ? verifyData.amount
                     : priceValue;
+                const refCode = verifyData.reference || verifyData.registrationId;
+                const confirmedPaymentId =
+                  verifyData.paymentId || paymentResponse.razorpay_payment_id;
                 setSubmittedData({
                   name: cleanFullName,
                   email: cleanEmail,
                   phone: cleanPhone,
                   webinarTitle,
-                  date: webinarDate,
-                  time: webinarTime,
-                  duration: webinarDuration,
+                  date: verifyData.date || webinarDate,
+                  time: verifyData.time || webinarTime,
+                  duration: verifyData.duration || webinarDuration,
                   paidAmount: confirmedPaidAmount,
+                  reference: refCode,
+                  paymentId: confirmedPaymentId,
+                  meetingUrl: verifyData.meetingUrl ?? activeWebinar?.meeting_url ?? null,
+                  whatsappGroupUrl:
+                    verifyData.whatsappGroupUrl ?? activeWebinar?.whatsapp_group_url ?? null,
+                  calendarUrl: verifyData.calendarUrl ?? null,
+                  whatsappConfirmationUrl:
+                    verifyData.whatsappConfirmationUrl ||
+                    buildFallbackWhatsAppUrl({
+                      name: cleanFullName,
+                      reference: refCode,
+                      paymentId: confirmedPaymentId,
+                    }),
+                  emailConfirmationSent: Boolean(verifyData.emailConfirmationSent),
+                  remindersScheduled: verifyData.remindersScheduled ?? emailRemindersConsent,
+                  postWebinarFollowupScheduled:
+                    verifyData.postWebinarFollowupScheduled ?? emailRemindersConsent,
+                  emailRemindersConsent,
+                  whatsappUpdatesConsent,
                 });
                 setIsSuccess(true);
+              } else if (
+                verifyRes.status === 503 ||
+                verifyData?.code === 'VERIFICATION_UNAVAILABLE'
+              ) {
+                const txId = verifyData?.paymentId || paymentResponse.razorpay_payment_id;
+                setServerError(
+                  `Your payment was received (Payment ID: ${txId}), and your registration is queued for verification. Please do not pay again — save this Payment ID or contact CBM Academy support if you do not receive confirmation shortly.`
+                );
               } else {
                 setServerError(
                   verifyData?.message ||
@@ -340,11 +449,15 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
               }
             } catch (vErr: any) {
               console.error('Payment verification failed:', vErr);
+              const txId = paymentResponse?.razorpay_payment_id;
               setServerError(
-                'Could not verify payment status with server. If your account was debited, your seat will be confirmed automatically.'
+                txId
+                  ? `Could not confirm payment status with server (Payment ID: ${txId}). Please save this Payment ID — if your account was debited, your seat will be confirmed automatically.`
+                  : 'Could not verify payment status with server. If your account was debited, your seat will be confirmed automatically.'
               );
             } finally {
               setIsSubmitting(false);
+              setPaymentStage('idle');
             }
           },
         };
@@ -352,6 +465,15 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
         const rzp = new (window as any).Razorpay(options);
         rzp.on('payment.failed', (resp: any) => {
           setIsSubmitting(false);
+          setPaymentStage('idle');
+          apiFetch('/api/webinars/payment-failed', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              registrationId: orderData.registrationId,
+              orderId: orderData.orderId,
+            }),
+          }).catch(() => null);
           setServerError(
             resp?.error?.description || 'Payment was unsuccessful or cancelled. Please try again.'
           );
@@ -361,44 +483,80 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
       } catch (payErr: any) {
         console.error('Razorpay order initiation failed:', payErr);
         setIsSubmitting(false);
+        setPaymentStage('idle');
         setServerError(payErr?.message || 'Could not connect to payment gateway. Please try again.');
         return;
       }
     }
 
     // =========================================================================
-    // 2. FREE WEBINAR FLOW (Keep existing free registration flow)
+    // 2. FREE WEBINAR FLOW (Server-First Registration, Email, & Reminders)
     // =========================================================================
+    let savedSuccessfully = false;
+    let submissionErrorMessage = '';
+    let serverConfirmation: any = null;
+
+    // Primary: Server API handles duplicate checks, persistence, confirmation email, & reminder scheduling
     try {
-      // Primary: Insert into webinar_registrations table (without .select() to respect RLS INSERT policy)
-      const regRecord = {
-        webinar_id: webinarId,
-        webinar_title: webinarTitle,
-        full_name: cleanFullName,
-        email: cleanEmail,
-        whatsapp_number: cleanPhone,
-        phone: cleanPhone,
-        registration_type: 'free',
-        amount: 0,
-        currency: 'INR',
-        payment_status: 'not_required',
-        registration_status: 'approved',
-      };
+      const response = await apiFetch('/api/webinars/register-free', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          webinarId,
+          webinarTitle,
+          fullName: cleanFullName,
+          email: cleanEmail,
+          whatsappNumber: cleanPhone,
+          phone: cleanPhone,
+          date: webinarDate,
+          time: webinarTime,
+          duration: webinarDuration,
+          emailRemindersConsent,
+          whatsappUpdatesConsent,
+          price: 0,
+          type: 'free',
+        }),
+      });
 
-      const { error: regError } = await supabase
-        .from('webinar_registrations')
-        .insert([regRecord]);
-
-      if (!regError) {
+      const result = await response.json().catch(() => null);
+      if (response.ok && result?.success) {
         savedSuccessfully = true;
-      } else {
-        console.warn('webinar_registrations table insert notice:', regError.message);
+        serverConfirmation = result;
+      } else if (result?.message) {
+        submissionErrorMessage = result.message;
       }
+    } catch (apiErr: any) {
+      console.warn('Server registration dispatch notice:', apiErr);
+    }
 
-      // Also persist to website_submissions table
-      const { error: subError } = await supabase
-        .from('website_submissions')
-        .insert([
+    // Fallback: Direct Supabase persistence only if server API could not save
+    if (!savedSuccessfully && !submissionErrorMessage) {
+      try {
+        const regRecord = {
+          webinar_id: webinarId,
+          webinar_title: webinarTitle,
+          full_name: cleanFullName,
+          email: cleanEmail,
+          whatsapp_number: cleanPhone,
+          phone: cleanPhone,
+          registration_type: 'free',
+          amount: 0,
+          currency: 'INR',
+          payment_status: 'not_required',
+          registration_status: 'approved',
+          email_reminders_consent: emailRemindersConsent,
+          whatsapp_updates_consent: whatsappUpdatesConsent,
+        };
+
+        const { error: regError } = await supabase
+          .from('webinar_registrations')
+          .insert([regRecord]);
+
+        if (!regError) {
+          savedSuccessfully = true;
+        }
+
+        const { error: subError } = await supabase.from('website_submissions').insert([
           {
             form_type: 'webinar_registration',
             name: cleanFullName,
@@ -417,18 +575,17 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
               duration: webinarDuration,
               registration_type: 'free',
               amount: 0,
+              email_reminders_consent: emailRemindersConsent,
+              whatsapp_updates_consent: whatsappUpdatesConsent,
             },
           },
         ]);
 
-      if (!subError) {
-        savedSuccessfully = true;
-      }
+        if (!subError) {
+          savedSuccessfully = true;
+        }
 
-      // Also persist to contact_submissions table
-      const { error: contactError } = await supabase
-        .from('contact_submissions')
-        .insert([
+        const { error: contactError } = await supabase.from('contact_submissions').insert([
           {
             full_name: cleanFullName,
             email: cleanEmail,
@@ -437,61 +594,40 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           },
         ]);
 
-      if (!contactError) {
-        savedSuccessfully = true;
-      }
-    } catch (dbErr: any) {
-      console.warn('Direct Supabase insert exception:', dbErr);
-    }
-
-    // Server API fallback & automated notification trigger
-    try {
-      const response = await apiFetch('/api/webinars/register-free', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          webinarId,
-          webinarTitle,
-          fullName: cleanFullName,
-          email: cleanEmail,
-          whatsappNumber: cleanPhone,
-          phone: cleanPhone,
-          date: webinarDate,
-          time: webinarTime,
-          duration: webinarDuration,
-          price: 0,
-          type: 'free',
-        }),
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        if (result.success) {
+        if (!contactError) {
           savedSuccessfully = true;
-        } else if (result.message) {
-          submissionErrorMessage = result.message;
         }
-      } else {
-        const errorData = await response.json().catch(() => null);
-        if (errorData?.message) {
-          submissionErrorMessage = errorData.message;
-        }
+      } catch (dbErr: any) {
+        console.warn('Direct Supabase fallback insert exception:', dbErr);
       }
-    } catch (apiErr: any) {
-      console.warn('Server registration dispatch notice:', apiErr);
     }
 
     setIsSubmitting(false);
 
     if (savedSuccessfully) {
+      const refCode = serverConfirmation?.reference || serverConfirmation?.registrationId;
       setSubmittedData({
         name: cleanFullName,
         email: cleanEmail,
         phone: cleanPhone,
         webinarTitle,
-        date: webinarDate,
-        time: webinarTime,
-        duration: webinarDuration,
+        date: serverConfirmation?.date || webinarDate,
+        time: serverConfirmation?.time || webinarTime,
+        duration: serverConfirmation?.duration || webinarDuration,
+        reference: refCode,
+        meetingUrl: serverConfirmation?.meetingUrl ?? activeWebinar?.meeting_url ?? null,
+        whatsappGroupUrl:
+          serverConfirmation?.whatsappGroupUrl ?? activeWebinar?.whatsapp_group_url ?? null,
+        calendarUrl: serverConfirmation?.calendarUrl ?? null,
+        whatsappConfirmationUrl:
+          serverConfirmation?.whatsappConfirmationUrl ||
+          buildFallbackWhatsAppUrl({ name: cleanFullName, reference: refCode }),
+        emailConfirmationSent: Boolean(serverConfirmation?.emailConfirmationSent),
+        remindersScheduled: serverConfirmation?.remindersScheduled ?? emailRemindersConsent,
+        postWebinarFollowupScheduled:
+          serverConfirmation?.postWebinarFollowupScheduled ?? emailRemindersConsent,
+        emailRemindersConsent,
+        whatsappUpdatesConsent,
       });
       setIsSuccess(true);
     } else {
@@ -506,7 +642,25 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
     setIsSuccess(false);
     setErrors({});
     setServerError('');
+    setPaymentStage('idle');
     onClose();
+  };
+
+  const safeMeetingUrl = getSafeHttpUrl(submittedData?.meetingUrl);
+  const safeWhatsappGroupUrl = getSafeHttpUrl(submittedData?.whatsappGroupUrl);
+  const safeWhatsappConfirmUrl = getSafeHttpUrl(submittedData?.whatsappConfirmationUrl);
+  const safeCalendarUrl = getSafeHttpUrl(submittedData?.calendarUrl);
+  const primaryWhatsappUrl = safeWhatsappGroupUrl || safeWhatsappConfirmUrl;
+
+  const submitButtonLabel = () => {
+    if (!isSubmitting) {
+      return isPaid ? `Book Seat / Pay ${displayPrice}` : 'Register Now';
+    }
+    if (!isPaid) return 'Confirming Seat...';
+    if (paymentStage === 'creating_order') return 'Initiating Payment...';
+    if (paymentStage === 'awaiting_payment') return 'Awaiting Payment...';
+    if (paymentStage === 'verifying_payment') return 'Verifying Payment...';
+    return 'Connecting to Payment...';
   };
 
   return (
@@ -558,14 +712,14 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
         </div>
 
         {/* Modal Body */}
-        <div className="p-6 sm:p-7">
+        <div className="p-6 sm:p-7 max-h-[82vh] overflow-y-auto">
           {isSuccess && submittedData ? (
             /* ===================================================
-               SUCCESS VIEW
+               SUCCESS VIEW (Full Confirmation & Workflow Summary)
             =================================================== */
-            <div id="webinar-register-success-view" className="text-center py-3 space-y-4">
-              <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
-                <CheckCircle2 className="h-9 w-9" />
+            <div id="webinar-register-success-view" className="text-center py-2 space-y-4">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
+                <CheckCircle2 className="h-8 w-8" />
               </div>
 
               <div>
@@ -573,14 +727,22 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   Registration Confirmed!
                 </h3>
                 <p className="mt-1 text-xs sm:text-sm text-slate-600">
-                  Thank you, <span className="font-bold text-[#072B57]">{submittedData.name}</span>! Your registration has been successfully received by CBM Academy. We look forward to seeing you at the session!
+                  Thank you, <span className="font-bold text-[#072B57]">{submittedData.name}</span>! Your seat for the live session is confirmed.
                 </p>
               </div>
 
               {/* Webinar Details Card */}
-              <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-left space-y-2 max-w-md mx-auto">
-                <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                  Confirmed Webinar
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-left space-y-2.5 max-w-md mx-auto">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                    Confirmed Webinar
+                  </span>
+                  {submittedData.paymentId && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                      <ShieldCheck className="w-3 h-3" />
+                      Payment Verified
+                    </span>
+                  )}
                 </div>
                 <div className="text-sm font-extrabold text-[#072B57] leading-snug">
                   {submittedData.webinarTitle}
@@ -595,7 +757,10 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                     <span>{submittedData.time}</span>
                   </div>
                   <div className="col-span-2 text-[11px] text-slate-500 flex items-center justify-between">
-                    <span>Duration: <span className="font-semibold text-slate-700">{submittedData.duration}</span></span>
+                    <span>
+                      Duration:{' '}
+                      <span className="font-semibold text-slate-700">{submittedData.duration}</span>
+                    </span>
                     <span className="font-extrabold text-[#072B57]">
                       {isPaid
                         ? `PAID • ${formatInrAmount(submittedData.paidAmount ?? priceValue)}`
@@ -603,14 +768,102 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                     </span>
                   </div>
                 </div>
+
+                {(submittedData.reference || submittedData.paymentId) && (
+                  <div className="pt-2 border-t border-slate-200 space-y-1 text-[11px] text-slate-500">
+                    {submittedData.reference && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Reference ID</span>
+                        <span className="font-mono font-bold text-[#072B57]">
+                          {submittedData.reference}
+                        </span>
+                      </div>
+                    )}
+                    {submittedData.paymentId && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Payment ID</span>
+                        <span className="font-mono font-semibold text-slate-700">
+                          {submittedData.paymentId}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
-              <p className="text-xs text-slate-500 leading-relaxed max-w-sm mx-auto">
-                Webinar details and Google Meet joining link will be shared with you on{' '}
-                <span className="font-semibold text-[#072B57]">{submittedData.email}</span> and WhatsApp ({submittedData.phone}).
-              </p>
+              {/* 7-Stage Confirmation & Reminder Status */}
+              <div className="rounded-xl bg-white border border-slate-200 p-3.5 text-left space-y-2 max-w-md mx-auto">
+                <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                  What Happens Next
+                </div>
+                <div className="space-y-1.5 text-xs text-slate-600">
+                  <div className="flex items-start gap-2">
+                    <Mail className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>
+                      {submittedData.emailConfirmationSent
+                        ? 'Confirmation email sent to '
+                        : 'Confirmation email queued for '}
+                      <span className="font-semibold text-[#072B57]">{submittedData.email}</span>
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>
+                      WhatsApp joining updates ready for{' '}
+                      <span className="font-semibold text-[#072B57]">{submittedData.phone}</span>
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Bell className="w-3.5 h-3.5 text-[#FF6B00] shrink-0 mt-0.5" />
+                    <span>
+                      Automated reminders (24h, 1h &amp; 15m before start) and post-webinar follow-up resources{' '}
+                      {submittedData.remindersScheduled ? 'scheduled' : 'available'}.
+                    </span>
+                  </div>
+                </div>
+              </div>
 
-              <div className="pt-2">
+              {/* Action Buttons */}
+              {(primaryWhatsappUrl || safeCalendarUrl || safeMeetingUrl) && (
+                <div className="flex flex-wrap items-center justify-center gap-2 max-w-md mx-auto pt-1">
+                  {primaryWhatsappUrl && (
+                    <a
+                      href={primaryWhatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2.5 text-xs font-bold text-white transition-colors shadow-xs"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>{safeWhatsappGroupUrl ? 'Join WhatsApp Group' : 'Confirm on WhatsApp'}</span>
+                    </a>
+                  )}
+                  {safeCalendarUrl && (
+                    <a
+                      href={safeCalendarUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 px-3.5 py-2.5 text-xs font-bold text-[#072B57] transition-colors"
+                    >
+                      <Calendar className="w-3.5 h-3.5 text-[#FF6B00]" />
+                      <span>Add to Calendar</span>
+                    </a>
+                  )}
+                  {safeMeetingUrl && (
+                    <a
+                      href={safeMeetingUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#FF6B00] hover:bg-[#e05f00] px-3.5 py-2.5 text-xs font-bold text-white transition-colors shadow-xs"
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      <span>Join Live Room</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-1">
                 <button
                   type="button"
                   id="btn-close-register-success"
@@ -801,8 +1054,36 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                 )}
               </div>
 
+              {/* 5. Email & WhatsApp Confirmation / Reminder Preferences */}
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 space-y-2">
+                <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={emailRemindersConsent}
+                    onChange={(e) => setEmailRemindersConsent(e.target.checked)}
+                    disabled={isSubmitting}
+                    className="mt-0.5 rounded border-slate-300 text-[#FF6B00] focus:ring-[#FF6B00]"
+                  />
+                  <span>
+                    Send registration confirmation, automated reminders (24h, 1h, 15m), and post-webinar follow-up by Email
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={whatsappUpdatesConsent}
+                    onChange={(e) => setWhatsappUpdatesConsent(e.target.checked)}
+                    disabled={isSubmitting}
+                    className="mt-0.5 rounded border-slate-300 text-[#FF6B00] focus:ring-[#FF6B00]"
+                  />
+                  <span>
+                    Send joining link &amp; session updates on WhatsApp
+                  </span>
+                </label>
+              </div>
+
               {/* Clear "Register Now" Submit Button */}
-              <div className="pt-2">
+              <div className="pt-1">
                 <button
                   type="submit"
                   id="btn-register-now"
@@ -812,18 +1093,18 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   {isSubmitting ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>{isPaid ? 'Connecting to Payment...' : 'Sending...'}</span>
+                      <span>{submitButtonLabel()}</span>
                     </>
                   ) : (
-                    <span>{isPaid ? `Book Seat / Pay ${displayPrice}` : 'Register Now'}</span>
+                    <span>{submitButtonLabel()}</span>
                   )}
                 </button>
               </div>
 
               <p className="text-center text-[11px] text-slate-400">
                 {isPaid
-                  ? `Official Live Masterclass (${displayPrice}) • Confirmation and joining details will be sent to your email.`
-                  : '100% Free Live Session • Confirmation and joining details will be sent to your email.'}
+                  ? `Official Live Masterclass (${displayPrice}) • Verified payment confirmation, reminders & joining details sent via Email & WhatsApp.`
+                  : '100% Free Live Session • Confirmation, reminders & joining details sent via Email & WhatsApp.'}
               </p>
             </form>
           )}

@@ -1,4 +1,4 @@
-import { WebinarRegistration } from '../types';
+import { ReminderLog, WebinarRegistration, WebinarReminderType } from '../types';
 import { apiFetch } from '../utils/apiConfig';
 import {
   getFreshAdminToken,
@@ -14,6 +14,7 @@ declare global {
 export interface ConfigStatusResponse {
   supabaseConfigured: boolean;
   razorpayConfigured: boolean;
+  razorpayVerificationConfigured?: boolean;
   razorpayKeyId: string | null;
 }
 
@@ -27,6 +28,8 @@ export interface FreeRegistrationParams {
   date?: string;
   time?: string;
   duration?: string;
+  emailRemindersConsent?: boolean;
+  whatsappUpdatesConsent?: boolean;
 }
 
 export interface PaidOrderParams {
@@ -40,6 +43,8 @@ export interface PaidOrderParams {
   date?: string;
   time?: string;
   duration?: string;
+  emailRemindersConsent?: boolean;
+  whatsappUpdatesConsent?: boolean;
 }
 
 export interface PaymentVerificationParams {
@@ -52,8 +57,14 @@ export interface PaymentVerificationParams {
   fullName: string;
   email: string;
   phone: string;
+  whatsappNumber?: string;
   message?: string;
   amount: number;
+  date?: string;
+  time?: string;
+  duration?: string;
+  emailRemindersConsent?: boolean;
+  whatsappUpdatesConsent?: boolean;
 }
 
 /**
@@ -113,6 +124,55 @@ async function safeFetchJson<T = any>(
   return data as T;
 }
 
+async function adminFetchJson<T = any>(
+  url: string,
+  token: string,
+  options?: RequestInit,
+  fallbackMessage = 'Admin request failed.'
+): Promise<T> {
+  const activeToken = (await getFreshAdminToken(false)) || token;
+
+  if (!activeToken) {
+    notifyAdminSessionExpired();
+    const err: any = new Error('Your admin session has expired. Please sign in again.');
+    err.status = 401;
+    throw err;
+  }
+
+  const buildHeaders = (bearer: string) => ({
+    ...(options?.headers || {}),
+    Authorization: `Bearer ${bearer}`,
+  });
+
+  try {
+    return await safeFetchJson<T>(
+      url,
+      { ...options, headers: buildHeaders(activeToken) },
+      fallbackMessage
+    );
+  } catch (err: any) {
+    if (err?.status === 401) {
+      const refreshedToken = await getFreshAdminToken(true);
+      if (refreshedToken && refreshedToken !== activeToken) {
+        try {
+          return await safeFetchJson<T>(
+            url,
+            { ...options, headers: buildHeaders(refreshedToken) },
+            fallbackMessage
+          );
+        } catch (retryErr: any) {
+          if (retryErr?.status === 401) {
+            notifyAdminSessionExpired();
+          }
+          throw retryErr;
+        }
+      }
+      notifyAdminSessionExpired();
+    }
+    throw err;
+  }
+}
+
 /**
  * Fetch configuration status (whether Razorpay credentials are set)
  */
@@ -169,23 +229,6 @@ export interface RegistrationStatusResponse {
 }
 
 /**
- * Simulate payment completion in Test Mode (for verification and development)
- */
-export async function simulateWebinarPayment(
-  registrationId: string
-): Promise<RegistrationStatusResponse> {
-  return await safeFetchJson<RegistrationStatusResponse>(
-    '/api/webinars/simulate-payment',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ registrationId }),
-    },
-    'Payment simulation failed.'
-  );
-}
-
-/**
  * Check registration & payment status by ID (polling)
  */
 export async function checkRegistrationStatus(
@@ -199,17 +242,51 @@ export async function checkRegistrationStatus(
 }
 
 /**
- * Create Razorpay Order on Server for Paid Webinar
+ * Create Razorpay Order on Server for Paid Webinar (with automatic fallback to Express route)
  */
 export async function createPaidWebinarOrder(data: PaidOrderParams): Promise<PaidOrderResponse> {
-  return await safeFetchJson<PaidOrderResponse>(
-    'https://cxeztssvgaeytdljoned.supabase.co/functions/v1/create-razorpay-order',
+  try {
+    return await safeFetchJson<PaidOrderResponse>(
+      'https://cxeztssvgaeytdljoned.supabase.co/functions/v1/create-razorpay-order',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      },
+      'Failed to create payment order.'
+    );
+  } catch (primaryErr) {
+    try {
+      return await safeFetchJson<PaidOrderResponse>(
+        '/api/webinars/create-order',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        },
+        'Failed to create payment order.'
+      );
+    } catch {
+      throw primaryErr;
+    }
+  }
+}
+
+/**
+ * Record a failed Razorpay checkout attempt without downgrading an already-paid registration
+ */
+export async function recordWebinarPaymentFailure(params: {
+  registrationId?: string;
+  orderId?: string;
+}) {
+  return await safeFetchJson(
+    '/api/webinars/payment-failed',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify(params),
     },
-    'Failed to create payment order.'
+    'Could not record payment failure.'
   );
 }
 
@@ -347,51 +424,84 @@ export async function fetchAdminRegistrations(
   if (filters?.status) params.append('status', filters.status);
 
   const queryUrl = `/api/webinars/registrations?${params.toString()}`;
-  const activeToken = (await getFreshAdminToken(false)) || token;
-
-  if (!activeToken) {
-    notifyAdminSessionExpired();
-    const err: any = new Error('Your admin session has expired. Please sign in again.');
-    err.status = 401;
-    throw err;
-  }
-
-  try {
-    const json = await safeFetchJson<{ registrations?: WebinarRegistration[] }>(
-      queryUrl,
-      {
-        headers: {
-          Authorization: `Bearer ${activeToken}`,
-        },
-      },
-      'Failed to fetch registrations.'
-    );
-
-    return json.registrations || [];
-  } catch (err: any) {
-    if (err?.status === 401) {
-      const refreshedToken = await getFreshAdminToken(true);
-      if (refreshedToken && refreshedToken !== activeToken) {
-        try {
-          const retryJson = await safeFetchJson<{ registrations?: WebinarRegistration[] }>(
-            queryUrl,
-            {
-              headers: {
-                Authorization: `Bearer ${refreshedToken}`,
-              },
-            },
-            'Failed to fetch registrations.'
-          );
-          return retryJson.registrations || [];
-        } catch (retryErr: any) {
-          if (retryErr?.status === 401) {
-            notifyAdminSessionExpired();
-          }
-          throw retryErr;
-        }
-      }
-      notifyAdminSessionExpired();
-    }
-    throw err;
-  }
+  const json = await adminFetchJson<{ registrations?: WebinarRegistration[] }>(
+    queryUrl,
+    token,
+    undefined,
+    'Failed to fetch registrations.'
+  );
+  return json.registrations || [];
 }
+
+/**
+ * Fetch Admin Reminder & Follow-up Logs
+ */
+export async function fetchWebinarReminderLogs(token: string): Promise<ReminderLog[]> {
+  const json = await adminFetchJson<{ logs?: ReminderLog[] }>(
+    '/api/webinars/reminder-logs',
+    token,
+    undefined,
+    'Failed to fetch reminder logs.'
+  );
+  return json.logs || [];
+}
+
+/**
+ * Resend Confirmation Email (Admin)
+ */
+export async function resendWebinarConfirmationEmail(
+  token: string,
+  registrationId: string
+): Promise<{ success: boolean; message?: string; whatsappUrl?: string }> {
+  return await adminFetchJson(
+    '/api/webinars/resend-email',
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ registrationId }),
+    },
+    'Failed to resend confirmation email.'
+  );
+}
+
+/**
+ * Send Reminder or Post-Webinar Follow-up (Admin)
+ */
+export async function sendWebinarReminder(
+  token: string,
+  registrationId: string,
+  reminderType: WebinarReminderType
+): Promise<{ success: boolean; message?: string; whatsappUrl?: string }> {
+  return await adminFetchJson(
+    '/api/webinars/send-reminder',
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ registrationId, reminderType }),
+    },
+    'Failed to send webinar notification.'
+  );
+}
+
+/**
+ * Toggle Attendee Attendance (Admin)
+ */
+export async function toggleWebinarAttendeeAttendance(
+  token: string,
+  registrationId: string,
+  attended: boolean
+): Promise<{ success: boolean }> {
+  return await adminFetchJson(
+    '/api/webinars/toggle-attendance',
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ registrationId, attended }),
+    },
+    'Failed to update attendance.'
+  );
+}
+

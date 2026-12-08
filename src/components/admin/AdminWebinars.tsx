@@ -35,6 +35,7 @@ import {
   composeStructuredDescription,
   splitExploreTopic,
 } from '../../utils/webinarContent';
+import { parseWebinarPrice } from '../../utils/webinarPricing';
 
 const DEFAULT_WEBINAR_POSTER =
   'https://images.unsplash.com/photo-1551836022-d5d88e9218df?auto=format&fit=crop&q=80&w=1200';
@@ -301,6 +302,8 @@ export const AdminWebinars: React.FC = () => {
       host: editWebinar.host || 'CBM Academy Expert Mentor',
       whatYouWillLearn: cleanTakeaways,
       registrationLink: editWebinar.registrationLink || '',
+      meeting_url: editWebinar.meeting_url?.trim() || '',
+      whatsapp_group_url: editWebinar.whatsapp_group_url?.trim() || '',
       capacity: editWebinar.capacity || 100,
       current_registrations: editWebinar.current_registrations || 0,
       status: editWebinar.status || 'published',
@@ -1024,6 +1027,35 @@ export const AdminWebinars: React.FC = () => {
                     onChange={(e) => setEditWebinar({ ...editWebinar, price: e.target.value })}
                     placeholder="Enter amount in ₹"
                     className="w-full p-2 border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-400"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">
+                    Live Meeting Link (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={editWebinar.meeting_url || ''}
+                    onChange={(e) => setEditWebinar({ ...editWebinar, meeting_url: e.target.value })}
+                    placeholder="https://meet.google.com/..."
+                    className="w-full p-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="font-semibold text-slate-700 block mb-1">
+                    WhatsApp Group Link (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={editWebinar.whatsapp_group_url || ''}
+                    onChange={(e) =>
+                      setEditWebinar({ ...editWebinar, whatsapp_group_url: e.target.value })
+                    }
+                    placeholder="https://chat.whatsapp.com/..."
+                    className="w-full p-2 border border-slate-200 rounded-lg"
                   />
                 </div>
               </div>

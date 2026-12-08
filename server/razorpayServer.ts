@@ -11,6 +11,10 @@ export function getRazorpayKeySecret(): string {
   return keySecret;
 }
 
+export function hasRazorpayKeySecret(): boolean {
+  return Boolean(getRazorpayKeySecret());
+}
+
 export function isRazorpayConfigured(): boolean {
   const keyId = getRazorpayKeyId();
   const keySecret = getRazorpayKeySecret();
