@@ -370,32 +370,37 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
               setPaymentStage('verifying_payment');
 
               // Step D: Server-side payment signature verification
-              const verifyRes = await apiFetch('/api/webinars/verify-payment', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  razorpay_order_id: paymentResponse.razorpay_order_id,
-                  razorpay_payment_id: paymentResponse.razorpay_payment_id,
-                  razorpay_signature: paymentResponse.razorpay_signature,
-                  registrationId: orderData.registrationId,
-                  email: cleanEmail,
-                  fullName: cleanFullName,
-                  phone: cleanPhone,
-                  whatsappNumber: cleanPhone,
-                  amount: priceValue,
-                  webinarId,
-                  webinarTitle,
-                  date: webinarDate,
-                  time: webinarTime,
-                  duration: webinarDuration,
-                  emailRemindersConsent,
-                  whatsappUpdatesConsent,
-                }),
-              });
+             
+const { data: verifyData, error: verifyError } =
+  await supabase.functions.invoke('verify-razorpay-payment', {
+    body: {
+      razorpay_order_id: paymentResponse.razorpay_order_id,
+      razorpay_payment_id: paymentResponse.razorpay_payment_id,
+      razorpay_signature: paymentResponse.razorpay_signature,
+      registrationId: orderData.registrationId,
+      email: cleanEmail,
+      fullName: cleanFullName,
+      phone: cleanPhone,
+      whatsappNumber: cleanPhone,
+      amount: priceValue,
+      webinarId,
+      webinarTitle,
+      date: webinarDate,
+      time: webinarTime,
+      duration: webinarDuration,
+      emailRemindersConsent,
+      whatsappUpdatesConsent,
+    },
+  });
 
-              const verifyData = await verifyRes.json().catch(() => null);
+if (verifyError) {
+  console.error(verifyError);
+  throw new Error('Payment verification is unavailable. Please contact support.');
+}
 
-              if (verifyRes.ok && verifyData?.success) {
+              
+
+              if (verifyData?.success && verifyData?.verified) {
                 const confirmedPaidAmount =
                   typeof verifyData.amount === 'number' && verifyData.amount > 0
                     ? verifyData.amount
@@ -433,14 +438,7 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
                   whatsappUpdatesConsent,
                 });
                 setIsSuccess(true);
-              } else if (
-                verifyRes.status === 503 ||
-                verifyData?.code === 'VERIFICATION_UNAVAILABLE'
-              ) {
-                const txId = verifyData?.paymentId || paymentResponse.razorpay_payment_id;
-                setServerError(
-                  `Your payment was received (Payment ID: ${txId}), and your registration is queued for verification. Please do not pay again — save this Payment ID or contact CBM Academy support if you do not receive confirmation shortly.`
-                );
+
               } else {
                 setServerError(
                   verifyData?.message ||
