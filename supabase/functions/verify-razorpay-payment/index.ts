@@ -61,6 +61,390 @@ function parsePositiveNumber(val: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) / 100 : 0;
 }
 
+const CONFIRMATION_EMAIL_SUBJECT = 'Registration Confirmed | CBM Academy';
+const sentConfirmationPaymentIds = new Set<string>();
+
+function cleanText(val: unknown): string {
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function safeHttpUrl(val: unknown): string | null {
+  const trimmed = cleanText(val);
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatInrAmount(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '';
+  return Number.isInteger(amount)
+    ? `₹${amount.toLocaleString('en-IN')}`
+    : `₹${amount.toFixed(2)}`;
+}
+
+interface DynamicWebinarEmailFields {
+  title: string;
+  date: string;
+  startTime: string;
+  duration: string;
+  venue: string;
+  meetingUrl: string | null;
+  host: string;
+  instructions: string;
+  whatsappGroupUrl: string | null;
+}
+
+function resolveDynamicWebinarEmailFields(
+  webinar: Record<string, any> | null,
+  fallbackTitle = ''
+): DynamicWebinarEmailFields {
+  const title = cleanText(webinar?.title) || cleanText(fallbackTitle);
+  const host = cleanText(webinar?.host || webinar?.host_name || webinar?.instructor);
+  const venue = cleanText(
+    webinar?.venue || webinar?.venue_address || webinar?.location || webinar?.address
+  );
+  const meetingUrl = safeHttpUrl(
+    webinar?.meeting_url || webinar?.meeting_link || webinar?.online_meeting_link
+  );
+  const whatsappGroupUrl = safeHttpUrl(webinar?.whatsapp_group_url);
+  const instructions = cleanText(
+    webinar?.joining_instructions || webinar?.instructions || webinar?.description
+  );
+
+  let date = cleanText(webinar?.display_date || webinar?.date);
+  let startTime = cleanText(webinar?.display_time || webinar?.time);
+
+  if ((!date || !startTime) && webinar?.start_datetime) {
+    const startDt = new Date(webinar.start_datetime);
+    if (!Number.isNaN(startDt.getTime())) {
+      if (!date) {
+        date = startDt.toLocaleDateString('en-IN', {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+          timeZone: 'Asia/Kolkata',
+        });
+      }
+      if (!startTime) {
+        startTime =
+          startDt.toLocaleTimeString('en-IN', {
+            hour: 'numeric',
+            minute: '2-digit',
+            hour12: true,
+            timeZone: 'Asia/Kolkata',
+          }) + ' IST';
+      }
+    }
+  }
+
+  if (startTime && !/\b(IST|UTC|GMT)\b/i.test(startTime)) {
+    startTime = `${startTime} IST`;
+  }
+
+  let duration = cleanText(webinar?.duration);
+  if (!duration && typeof webinar?.duration_minutes === 'number' && webinar.duration_minutes > 0) {
+    duration = `${webinar.duration_minutes} mins`;
+  }
+
+  return {
+    title,
+    date,
+    startTime,
+    duration,
+    venue,
+    meetingUrl,
+    host,
+    instructions,
+    whatsappGroupUrl,
+  };
+}
+
+function buildRegistrationConfirmationEmail(params: {
+  studentName: string;
+  webinar: DynamicWebinarEmailFields;
+  amountPaidInINR: number;
+  paymentId: string;
+  registrationReference: string;
+}): { subject: string; html: string; text: string } {
+  const { studentName, webinar, amountPaidInINR, paymentId, registrationReference } = params;
+  const amountDisplay = formatInrAmount(amountPaidInINR);
+  const hasStudentName = Boolean(studentName);
+  const hasTitle = Boolean(webinar.title);
+  const instructionsHtml = webinar.instructions
+    ? escapeHtml(webinar.instructions).replace(/\r?\n/g, '<br />')
+    : '';
+
+  const detailRows: Array<{ label: string; valueHtml: string; valueText: string; mono?: boolean }> =
+    [];
+
+  if (hasStudentName) {
+    detailRows.push({
+      label: 'Student Name',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(studentName)}</span>`,
+      valueText: studentName,
+    });
+  }
+  detailRows.push({
+    label: 'Registration Status',
+    valueHtml: `<span style="color:#059669;font-weight:700;">Confirmed</span>`,
+    valueText: 'Confirmed',
+  });
+  if (hasTitle) {
+    detailRows.push({
+      label: 'Course / Webinar',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.title)}</span>`,
+      valueText: webinar.title,
+    });
+  }
+  if (webinar.date) {
+    detailRows.push({
+      label: 'Date',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.date)}</span>`,
+      valueText: webinar.date,
+    });
+  }
+  if (webinar.startTime) {
+    detailRows.push({
+      label: 'Start Time',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.startTime)}</span>`,
+      valueText: webinar.startTime,
+    });
+  }
+  if (webinar.duration) {
+    detailRows.push({
+      label: 'Duration',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.duration)}</span>`,
+      valueText: webinar.duration,
+    });
+  }
+  if (webinar.venue) {
+    detailRows.push({
+      label: 'Venue',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.venue)}</span>`,
+      valueText: webinar.venue,
+    });
+  }
+  if (webinar.meetingUrl) {
+    detailRows.push({
+      label: 'Online Meeting Link',
+      valueHtml: `<a href="${escapeHtml(webinar.meetingUrl)}" target="_blank" rel="noopener noreferrer" style="color:#2563EB;font-weight:700;text-decoration:underline;word-break:break-all;">${escapeHtml(webinar.meetingUrl)}</a>`,
+      valueText: webinar.meetingUrl,
+    });
+  }
+  if (webinar.host) {
+    detailRows.push({
+      label: 'Host',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.host)}</span>`,
+      valueText: webinar.host,
+    });
+  }
+  if (amountDisplay) {
+    detailRows.push({
+      label: 'Amount Paid',
+      valueHtml: `<span style="color:#072B57;font-weight:800;">${escapeHtml(amountDisplay)} (Paid)</span>`,
+      valueText: `${amountDisplay} (Paid)`,
+    });
+  }
+  if (paymentId) {
+    detailRows.push({
+      label: 'Razorpay Payment ID',
+      valueHtml: `<span style="color:#072B57;font-weight:700;font-family:monospace;">${escapeHtml(paymentId)}</span>`,
+      valueText: paymentId,
+      mono: true,
+    });
+  }
+  if (registrationReference) {
+    detailRows.push({
+      label: 'Registration Reference ID',
+      valueHtml: `<span style="color:#EA580C;font-weight:700;font-family:monospace;">${escapeHtml(registrationReference)}</span>`,
+      valueText: registrationReference,
+      mono: true,
+    });
+  }
+
+  const rowsHtml = detailRows
+    .map((row, idx) => {
+      const borderStyle = idx < detailRows.length - 1 ? 'border-bottom:1px dashed #E2E8F0;' : '';
+      return `<tr>
+                <td style="padding:9px 0;color:#64748B;width:42%;vertical-align:top;${borderStyle}">${escapeHtml(row.label)}</td>
+                <td style="padding:9px 0;text-align:right;vertical-align:top;${borderStyle}">${row.valueHtml}</td>
+              </tr>`;
+    })
+    .join('\n');
+
+  const introParts: string[] = [
+    'Thank you for registering with <strong>CBM Academy</strong>.',
+  ];
+  if (amountDisplay) {
+    introParts.push(`Your payment of <strong>${escapeHtml(amountDisplay)}</strong> has been successfully verified.`);
+  } else {
+    introParts.push('Your payment has been successfully verified.');
+  }
+  if (hasTitle) {
+    introParts.push(
+      `Your registration for <strong>${escapeHtml(webinar.title)}</strong> is officially confirmed.`
+    );
+  } else {
+    introParts.push('Your registration is officially confirmed.');
+  }
+
+  const joiningBulletsHtml: string[] = [
+    'Please arrive or join at least <strong>10 minutes prior</strong> to the scheduled start time.',
+    `Keep your Registration Reference ID (<strong>${escapeHtml(registrationReference)}</strong>) and Razorpay Payment ID (<strong>${escapeHtml(paymentId)}</strong>) saved for your records.`,
+  ];
+  if (webinar.meetingUrl) {
+    joiningBulletsHtml.push(
+      'Use the <strong>Join Live Session</strong> button or Online Meeting Link above with a stable internet connection to enter on time.'
+    );
+  }
+  if (webinar.venue) {
+    joiningBulletsHtml.push(
+      `Please report to the venue address listed above (<strong>${escapeHtml(webinar.venue)}</strong>) with this confirmation email ready.`
+    );
+  }
+  joiningBulletsHtml.push(
+    'For any assistance, contact <a href="mailto:office@cbmacademy.in" style="color:#072B57;font-weight:600;">office@cbmacademy.in</a> or WhatsApp <strong>+91 92115 83150</strong>.'
+  );
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(CONFIRMATION_EMAIL_SUBJECT)}</title>
+</head>
+<body style="margin:0;padding:24px 12px;background-color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px;margin:0 auto;background-color:#FFFFFF;border-radius:14px;border:1px solid #E2E8F0;overflow:hidden;">
+    <tr>
+      <td style="background-color:#072B57;padding:30px 28px;text-align:center;">
+        <p style="margin:0 0 8px;color:#FED7AA;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1.4px;">CBM Academy &bull; New Delhi</p>
+        <h1 style="margin:0 0 10px;color:#FFFFFF;font-size:24px;font-weight:800;line-height:1.25;">Registration Successful!</h1>
+        <span style="display:inline-block;padding:5px 14px;border-radius:999px;background-color:#10B981;color:#FFFFFF;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.6px;">Payment Verified &bull; Seat Confirmed</span>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:28px 28px 24px;">
+        <p style="margin:0 0 12px;font-size:15px;color:#072B57;">${hasStudentName ? `Dear <strong>${escapeHtml(studentName)}</strong>,` : 'Hello,'}</p>
+        <p style="margin:0 0 20px;font-size:14px;color:#475569;line-height:1.65;">${introParts.join(' ')}</p>
+        ${
+          hasTitle
+            ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFF7ED;border:1px solid #FED7AA;border-radius:10px;margin-bottom:20px;">
+          <tr><td style="padding:16px 18px;">
+            <p style="margin:0 0 4px;font-size:11px;font-weight:800;color:#EA580C;text-transform:uppercase;letter-spacing:0.8px;">Selected Course / Webinar</p>
+            <h2 style="margin:0;font-size:18px;font-weight:800;color:#072B57;line-height:1.35;">${escapeHtml(webinar.title)}</h2>
+            ${webinar.host ? `<p style="margin:6px 0 0;font-size:12px;color:#64748B;">Host: <strong style="color:#072B57;">${escapeHtml(webinar.host)}</strong></p>` : ''}
+          </td></tr>
+        </table>`
+            : ''
+        }
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;margin-bottom:22px;">
+          <tr><td style="padding:14px 18px 6px;">
+            <p style="margin:0;font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:0.8px;">Registration &amp; Payment Details</p>
+          </td></tr>
+          <tr><td style="padding:6px 18px 14px;">
+            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:13px;border-collapse:collapse;">
+              ${rowsHtml}
+            </table>
+          </td></tr>
+        </table>
+        ${
+          webinar.meetingUrl || webinar.whatsappGroupUrl
+            ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;"><tr><td align="center">${
+                webinar.meetingUrl
+                  ? `<a href="${escapeHtml(webinar.meetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;margin:4px;background-color:#FF6B00;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join Live Session</a>`
+                  : ''
+              }${
+                webinar.whatsappGroupUrl
+                  ? `<a href="${escapeHtml(webinar.whatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;margin:4px;background-color:#16A34A;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join WhatsApp Group</a>`
+                  : ''
+              }</td></tr></table>`
+            : ''
+        }
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFBEB;border:1px solid #FDE68A;border-left:4px solid #FF6B00;border-radius:8px;margin-bottom:22px;">
+          <tr><td style="padding:16px 18px;">
+            <p style="margin:0 0 8px;font-size:13px;font-weight:800;color:#072B57;text-transform:uppercase;letter-spacing:0.5px;">Important Joining Instructions &amp; Details</p>
+            ${instructionsHtml ? `<p style="margin:0 0 10px;font-size:12.5px;color:#334155;line-height:1.55;">${instructionsHtml}</p>` : ''}
+            <ul style="margin:0;padding-left:18px;font-size:12.5px;color:#475569;line-height:1.65;">
+              ${joiningBulletsHtml.map((item) => `<li>${item}</li>`).join('\n              ')}
+            </ul>
+          </td></tr>
+        </table>
+        <p style="margin:0 0 10px;font-size:14px;color:#334155;line-height:1.65;">Thank you for choosing <strong>CBM Academy</strong>. We look forward to welcoming you${hasTitle ? ` to <strong>${escapeHtml(webinar.title)}</strong>` : ''} and supporting your learning journey.</p>
+        <p style="margin:0;font-size:14px;color:#072B57;line-height:1.6;">Warm regards,<br /><strong>Team CBM Academy</strong><br /><span style="font-size:12px;color:#64748B;">CBM Academy Digital Marketing Institute &bull; New Delhi</span></p>
+      </td>
+    </tr>
+    <tr>
+      <td style="background-color:#F8FAFC;padding:18px 24px;text-align:center;font-size:12px;color:#64748B;border-top:1px solid #E2E8F0;">
+        <p style="margin:0 0 4px;color:#072B57;font-weight:700;">CBM Academy Digital Marketing Institute</p>
+        <p style="margin:0;">E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025 &bull; office@cbmacademy.in &bull; +91 92115 83150</p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const text = [
+    `CBM ACADEMY — REGISTRATION CONFIRMED`,
+    ``,
+    hasStudentName ? `Dear ${studentName},` : `Hello,`,
+    ``,
+    [
+      `Thank you for registering with CBM Academy.`,
+      amountDisplay
+        ? `Your payment of ${amountDisplay} has been successfully verified.`
+        : `Your payment has been successfully verified.`,
+      hasTitle
+        ? `Your registration for "${webinar.title}" is officially confirmed.`
+        : `Your registration is officially confirmed.`,
+    ].join(' '),
+    ``,
+    `REGISTRATION & PAYMENT DETAILS`,
+    ...detailRows.map((row) => `- ${row.label}: ${row.valueText}`),
+    ...(webinar.whatsappGroupUrl ? [`- WhatsApp Group: ${webinar.whatsappGroupUrl}`] : []),
+    ``,
+    `IMPORTANT JOINING INSTRUCTIONS & DETAILS`,
+    ...(webinar.instructions ? [webinar.instructions, ``] : []),
+    `- Please arrive or join at least 10 minutes prior to the scheduled start time.`,
+    `- Keep your Registration Reference ID (${registrationReference}) and Razorpay Payment ID (${paymentId}) saved for your records.`,
+    ...(webinar.meetingUrl
+      ? [`- Use your Online Meeting Link above with a stable internet connection to enter on time.`]
+      : []),
+    ...(webinar.venue
+      ? [`- Please report to the venue address (${webinar.venue}) with this confirmation email ready.`]
+      : []),
+    `- For assistance, contact office@cbmacademy.in or WhatsApp +91 92115 83150.`,
+    ``,
+    `Thank you for choosing CBM Academy. We look forward to welcoming you${hasTitle ? ` to "${webinar.title}"` : ''}!`,
+    ``,
+    `Warm regards,`,
+    `Team CBM Academy`,
+    `CBM Academy Digital Marketing Institute, New Delhi`,
+    `E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025`,
+    `office@cbmacademy.in | +91 92115 83150`,
+  ].join('\n');
+
+  return {
+    subject: CONFIRMATION_EMAIL_SUBJECT,
+    html,
+    text,
+  };
+}
+
 Deno.serve(async (req: Request): Promise<Response> => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -231,16 +615,23 @@ Deno.serve(async (req: Request): Promise<Response> => {
     // 4. Optional Supabase DB cross-check & direct persistence (supports static hosting too)
     let webinarDetails: Record<string, any> | null = null;
     let referenceCode: string | null = null;
+    let matchedRegRow: Record<string, any> | null = null;
+    let matchedSubmissionId: string | null = null;
+    let updatedSubmissionFormData: Record<string, any> | null = null;
+    let confirmationEmailAlreadySent = sentConfirmationPaymentIds.has(paymentId);
     const paidAtIso = new Date().toISOString();
 
-    if (supabaseUrl && serviceRoleKey) {
-      const sbHeaders = {
-        apikey: serviceRoleKey,
-        Authorization: `Bearer ${serviceRoleKey}`,
-        'Content-Type': 'application/json',
-        Prefer: 'return=representation',
-      };
+    const sbHeaders =
+      supabaseUrl && serviceRoleKey
+        ? {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          }
+        : null;
 
+    if (supabaseUrl && serviceRoleKey && sbHeaders) {
       // Fetch authoritative webinar details for price & meeting/WhatsApp links
       if (webinarId) {
         try {
@@ -309,8 +700,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
           );
           if (updRes.ok) {
             const updatedRows = await updRes.json().catch(() => []);
-            if (Array.isArray(updatedRows) && updatedRows[0]?.payment_reference) {
-              referenceCode = String(updatedRows[0].payment_reference);
+            if (Array.isArray(updatedRows) && updatedRows[0]) {
+              matchedRegRow = updatedRows[0];
+              if (updatedRows[0].payment_reference) {
+                referenceCode = String(updatedRows[0].payment_reference);
+              }
+              if (updatedRows[0].confirmation_email_sent_at) {
+                confirmationEmailAlreadySent = true;
+              }
             }
           }
         } catch {
@@ -339,6 +736,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
             if (recentRes.ok) {
               const rows = await recentRes.json().catch(() => []);
               if (Array.isArray(rows)) {
+                if (
+                  rows.some((row: any) => {
+                    const fd = row?.form_data || {};
+                    return (
+                      (fd.razorpay_payment_id === paymentId ||
+                        fd.confirmation_email_payment_id === paymentId) &&
+                      Boolean(fd.confirmation_email_sent_at)
+                    );
+                  })
+                ) {
+                  confirmationEmailAlreadySent = true;
+                }
                 matchedSubmission = rows.find((row: any) => {
                   const fd = row?.form_data || {};
                   return (
@@ -353,35 +762,102 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
           if (matchedSubmission) {
             const prevFd = matchedSubmission.form_data || {};
+            if (
+              Boolean(prevFd.confirmation_email_sent_at) ||
+              prevFd.confirmation_email_payment_id === paymentId
+            ) {
+              confirmationEmailAlreadySent = true;
+            }
             referenceCode =
               referenceCode ||
               prevFd.payment_reference ||
               prevFd.reference ||
               `CBM-WEB-2026-${orderId.slice(-6).toUpperCase()}`;
+            matchedSubmissionId = String(matchedSubmission.id);
+            updatedSubmissionFormData = {
+              ...prevFd,
+              payment_status: 'paid',
+              registration_status: 'approved',
+              razorpay_order_id: orderId,
+              razorpay_payment_id: paymentId,
+              razorpay_signature: signature,
+              payment_reference: referenceCode,
+              reference: referenceCode,
+              paid_at: paidAtIso,
+              ...(paidAmountInINR > 0 ? { amount: paidAmountInINR } : {}),
+            };
             await fetch(
-              `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(String(matchedSubmission.id))}`,
+              `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(matchedSubmissionId)}`,
               {
                 method: 'PATCH',
                 headers: sbHeaders,
                 body: JSON.stringify({
-                  form_data: {
-                    ...prevFd,
-                    payment_status: 'paid',
-                    registration_status: 'approved',
-                    razorpay_order_id: orderId,
-                    razorpay_payment_id: paymentId,
-                    razorpay_signature: signature,
-                    payment_reference: referenceCode,
-                    reference: referenceCode,
-                    paid_at: paidAtIso,
-                    ...(paidAmountInINR > 0 ? { amount: paidAmountInINR } : {}),
-                  },
+                  form_data: updatedSubmissionFormData,
                 }),
               }
             );
           }
         } catch {
           // Non-fatal
+        }
+      }
+
+      // Cross-check duplicate email delivery by razorpay_payment_id across stored registrations
+      if (!confirmationEmailAlreadySent && paymentId) {
+        try {
+          const dupRegRes = await fetch(
+            `${supabaseUrl}/rest/v1/webinar_registrations?razorpay_payment_id=eq.${encodeURIComponent(paymentId)}&confirmation_email_sent_at=not.is.null&select=id&limit=1`,
+            { headers: sbHeaders }
+          );
+          if (dupRegRes.ok) {
+            const dupRows = await dupRegRes.json().catch(() => []);
+            if (Array.isArray(dupRows) && dupRows.length > 0) {
+              confirmationEmailAlreadySent = true;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+
+        if (!confirmationEmailAlreadySent) {
+          try {
+            const dupSubRes = await fetch(
+              `${supabaseUrl}/rest/v1/website_submissions?form_type=eq.webinar_registration&form_data->>confirmation_email_payment_id=eq.${encodeURIComponent(paymentId)}&select=id&limit=1`,
+              { headers: sbHeaders }
+            );
+            if (dupSubRes.ok) {
+              const dupSubRows = await dupSubRes.json().catch(() => []);
+              if (Array.isArray(dupSubRows) && dupSubRows.length > 0) {
+                confirmationEmailAlreadySent = true;
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+
+      // If webinarId was not in the request body, resolve it from the saved registration and fetch webinar details
+      if (!webinarDetails) {
+        const effectiveWebinarId =
+          webinarId ||
+          cleanText(matchedRegRow?.webinar_id) ||
+          cleanText(updatedSubmissionFormData?.webinar_id || updatedSubmissionFormData?.webinarId);
+        if (effectiveWebinarId) {
+          try {
+            const wRes = await fetch(
+              `${supabaseUrl}/rest/v1/webinars?id=eq.${encodeURIComponent(effectiveWebinarId)}&select=*&limit=1`,
+              { headers: sbHeaders }
+            );
+            if (wRes.ok) {
+              const wRows = await wRes.json().catch(() => []);
+              if (Array.isArray(wRows) && wRows[0]) {
+                webinarDetails = wRows[0];
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
         }
       }
     }
@@ -392,201 +868,174 @@ Deno.serve(async (req: Request): Promise<Response> => {
         : parsePositiveNumber(webinarDetails?.price) || parsePositiveNumber(body?.amount);
 
     const finalReference = referenceCode || `CBM-WEB-2026-${orderId.slice(-6).toUpperCase()}`;
-    const resolvedTitle = String(webinarDetails?.title || body?.webinarTitle || 'CBM Academy Live Session').trim();
-    const resolvedDescription = String(webinarDetails?.description || '').trim();
-    const resolvedHost = String(webinarDetails?.host || '').trim();
-    const resolvedVenue = String(webinarDetails?.venue || webinarDetails?.location || '').trim();
-    const resolvedMeetingUrl =
-      typeof webinarDetails?.meeting_url === 'string' && /^https?:\/\//i.test(webinarDetails.meeting_url.trim())
-        ? webinarDetails.meeting_url.trim()
-        : null;
-    const resolvedWhatsappUrl =
-      typeof webinarDetails?.whatsapp_group_url === 'string' &&
-      /^https?:\/\//i.test(webinarDetails.whatsapp_group_url.trim())
-        ? webinarDetails.whatsapp_group_url.trim()
-        : null;
+    const dynamicWebinar = resolveDynamicWebinarEmailFields(
+      webinarDetails,
+      cleanText(updatedSubmissionFormData?.webinar_title || updatedSubmissionFormData?.webinarTitle) ||
+        cleanText(body?.webinarTitle)
+    );
 
-    // Resolve dynamic date & timing from the selected course/webinar record
-    let resolvedDate = String(webinarDetails?.display_date || webinarDetails?.date || '').trim();
-    let resolvedTime = String(webinarDetails?.display_time || webinarDetails?.time || '').trim();
-    if ((!resolvedDate || !resolvedTime) && webinarDetails?.start_datetime) {
-      const startDt = new Date(webinarDetails.start_datetime);
-      if (!Number.isNaN(startDt.getTime())) {
-        if (!resolvedDate) {
-          resolvedDate = startDt.toLocaleDateString('en-IN', {
-            weekday: 'short',
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-            timeZone: 'Asia/Kolkata',
-          });
-        }
-        if (!resolvedTime) {
-          resolvedTime =
-            startDt.toLocaleTimeString('en-IN', {
-              hour: 'numeric',
-              minute: '2-digit',
-              hour12: true,
-              timeZone: 'Asia/Kolkata',
-            }) + ' IST';
-        }
-      }
-    }
-    resolvedDate = resolvedDate || String(body?.date || '').trim() || 'Upcoming Live Session';
-    resolvedTime = resolvedTime || String(body?.time || '').trim() || '6:00 PM IST';
-    if (!/\bIST\b/i.test(resolvedTime)) resolvedTime = `${resolvedTime} IST`;
-    const resolvedDuration = String(
-      webinarDetails?.duration ||
-        body?.duration ||
-        (webinarDetails?.duration_minutes ? `${webinarDetails.duration_minutes} mins` : '60 Minutes')
-    ).trim();
-
-    // Non-blocking CBM Academy Registration Confirmation Email (runs only when student email is supplied directly)
+    // 5. Additional CBM Academy Registration Confirmation Email via Resend (only after successful server-side verification)
     let emailConfirmationSent = false;
-    const recipientEmail = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+    let emailConfirmationId: string | null = null;
+    let emailConfirmationDuplicatePrevented = false;
+
+    const recipientEmail =
+      cleanText(body?.email).toLowerCase() ||
+      cleanText(matchedRegRow?.email).toLowerCase() ||
+      cleanText(updatedSubmissionFormData?.email).toLowerCase();
     const recipientName =
-      (typeof body?.fullName === 'string' ? body.fullName.trim() : '') || 'Student';
-    const resendApiKey = (Deno.env.get('RESEND_API_KEY') || '').trim();
-    const resendFromEmail = (
-      Deno.env.get('RESEND_FROM_EMAIL') || 'CBM Academy <onboarding@resend.dev>'
-    ).trim();
+      cleanText(body?.fullName) ||
+      cleanText(matchedRegRow?.full_name) ||
+      cleanText(
+        updatedSubmissionFormData?.full_name ||
+          updatedSubmissionFormData?.fullName ||
+          updatedSubmissionFormData?.name
+      );
+    const resendApiKey = cleanText(Deno.env.get('RESEND_API_KEY'));
+    const resendFromEmail = cleanText(Deno.env.get('RESEND_FROM_EMAIL'));
 
-    if (recipientEmail && resendApiKey) {
+    if (confirmationEmailAlreadySent) {
+      emailConfirmationSent = true;
+      emailConfirmationDuplicatePrevented = true;
+      console.log(
+        '[verify-razorpay-payment] Skipping duplicate confirmation email for already-notified payment:',
+        { paymentId, recipientEmail: recipientEmail || null }
+      );
+    } else if (!recipientEmail) {
+      console.error(
+        '[verify-razorpay-payment] Confirmation email skipped: student email address is unavailable.',
+        { paymentId, registrationId: registrationId || null }
+      );
+    } else if (!resendApiKey || !resendFromEmail) {
+      console.error(
+        '[verify-razorpay-payment] Confirmation email failed: RESEND_API_KEY or RESEND_FROM_EMAIL is not configured in Supabase Edge Function Secrets.',
+        {
+          hasResendApiKey: Boolean(resendApiKey),
+          hasResendFromEmail: Boolean(resendFromEmail),
+          paymentId,
+          recipientEmail,
+        }
+      );
+    } else {
       try {
-        const esc = (v: unknown) =>
-          String(v ?? '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-        const amountDisplay = Number.isInteger(paidAmountInINR)
-          ? `₹${paidAmountInINR.toLocaleString('en-IN')}`
-          : `₹${paidAmountInINR.toFixed(2)}`;
-        const venueHtml = resolvedVenue
-          ? esc(resolvedVenue)
-          : resolvedMeetingUrl
-          ? 'Online Live Session'
-          : 'Online Live Session (Joining link will be sent before start)';
-        const descHtml = resolvedDescription
-          ? esc(resolvedDescription).replace(/\r?\n/g, '<br />')
-          : '';
-        const emailSubject = `Registration Confirmed: ${resolvedTitle} | CBM Academy`;
-        const emailHtml = `<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${esc(emailSubject)}</title></head>
-<body style="margin:0;padding:24px 12px;background-color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px;margin:0 auto;background-color:#FFFFFF;border-radius:14px;border:1px solid #E2E8F0;overflow:hidden;">
-    <tr>
-      <td style="background-color:#072B57;padding:30px 28px;text-align:center;">
-        <p style="margin:0 0 8px;color:#FED7AA;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1.4px;">CBM Academy &bull; New Delhi</p>
-        <h1 style="margin:0 0 10px;color:#FFFFFF;font-size:24px;font-weight:800;line-height:1.25;">Registration Successful!</h1>
-        <span style="display:inline-block;padding:5px 14px;border-radius:999px;background-color:#10B981;color:#FFFFFF;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.6px;">Payment Confirmed &bull; Seat Reserved</span>
-      </td>
-    </tr>
-    <tr>
-      <td style="padding:28px 28px 24px;">
-        <p style="margin:0 0 12px;font-size:15px;color:#072B57;">Dear <strong>${esc(recipientName)}</strong>,</p>
-        <p style="margin:0 0 20px;font-size:14px;color:#475569;line-height:1.65;">
-          Thank you for registering with <strong>CBM Academy</strong>! Your payment of <strong>${esc(amountDisplay)}</strong> has been received and your registration for <strong>${esc(resolvedTitle)}</strong> is officially confirmed. Below are your complete session and registration details.
-        </p>
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFF7ED;border:1px solid #FED7AA;border-radius:10px;margin-bottom:20px;">
-          <tr><td style="padding:16px 18px;">
-            <p style="margin:0 0 4px;font-size:11px;font-weight:800;color:#EA580C;text-transform:uppercase;letter-spacing:0.8px;">Selected Course / Webinar</p>
-            <h2 style="margin:0;font-size:18px;font-weight:800;color:#072B57;line-height:1.35;">${esc(resolvedTitle)}</h2>
-            ${resolvedHost ? `<p style="margin:6px 0 0;font-size:12px;color:#64748B;">Instructor / Host: <strong style="color:#072B57;">${esc(resolvedHost)}</strong></p>` : ''}
-          </td></tr>
-        </table>
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;margin-bottom:22px;">
-          <tr><td style="padding:14px 18px;">
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:13px;border-collapse:collapse;">
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;width:42%;">Student Name</td><td style="padding:8px 0;color:#072B57;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;">${esc(recipientName)}</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Registration Status</td><td style="padding:8px 0;color:#059669;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;">Confirmed</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Reference ID</td><td style="padding:8px 0;color:#EA580C;font-weight:700;font-family:monospace;text-align:right;border-bottom:1px dashed #E2E8F0;">${esc(finalReference)}</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Date</td><td style="padding:8px 0;color:#072B57;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;">${esc(resolvedDate)}</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Timing</td><td style="padding:8px 0;color:#072B57;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;">${esc(resolvedTime)}</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Duration</td><td style="padding:8px 0;color:#072B57;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;">${esc(resolvedDuration)}</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Venue / Mode</td><td style="padding:8px 0;color:#072B57;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;">${venueHtml}</td></tr>
-              ${resolvedMeetingUrl ? `<tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Online Meeting Link</td><td style="padding:8px 0;font-weight:700;text-align:right;border-bottom:1px dashed #E2E8F0;"><a href="${esc(resolvedMeetingUrl)}" target="_blank" rel="noopener noreferrer" style="color:#2563EB;text-decoration:underline;">Join Live Session</a></td></tr>` : ''}
-              <tr><td style="padding:8px 0;color:#64748B;border-bottom:1px dashed #E2E8F0;">Payment Amount</td><td style="padding:8px 0;color:#072B57;font-weight:800;text-align:right;border-bottom:1px dashed #E2E8F0;">${esc(amountDisplay)} (Paid)</td></tr>
-              <tr><td style="padding:8px 0;color:#64748B;">Payment ID</td><td style="padding:8px 0;color:#072B57;font-weight:700;font-family:monospace;text-align:right;">${esc(paymentId)}</td></tr>
-            </table>
-          </td></tr>
-        </table>
-        ${resolvedMeetingUrl || resolvedWhatsappUrl ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;"><tr><td align="center">${resolvedMeetingUrl ? `<a href="${esc(resolvedMeetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;margin:4px;background-color:#FF6B00;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join Live Session</a>` : ''}${resolvedWhatsappUrl ? `<a href="${esc(resolvedWhatsappUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;margin:4px;background-color:#16A34A;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join WhatsApp Group</a>` : ''}</td></tr></table>` : ''}
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFBEB;border:1px solid #FDE68A;border-left:4px solid #FF6B00;border-radius:8px;margin-bottom:22px;">
-          <tr><td style="padding:16px 18px;">
-            <p style="margin:0 0 8px;font-size:13px;font-weight:800;color:#072B57;text-transform:uppercase;letter-spacing:0.5px;">Important Instructions &amp; Details</p>
-            ${descHtml ? `<p style="margin:0 0 10px;font-size:12.5px;color:#334155;line-height:1.55;">${descHtml}</p>` : ''}
-            <ul style="margin:0;padding-left:18px;font-size:12.5px;color:#475569;line-height:1.65;">
-              <li>Please join at least <strong>10 minutes prior</strong> to the scheduled start time with a stable internet connection.</li>
-              <li>Save your Reference ID (<strong>${esc(finalReference)}</strong>) and Payment ID (<strong>${esc(paymentId)}</strong>) for your records.</li>
-              <li>${resolvedMeetingUrl ? 'Use the <strong>Join Live Session</strong> button above to enter the session room on time.' : 'If your session is online, the live joining link will also be shared on your email and WhatsApp before the session starts.'}</li>
-              <li>Need assistance? Contact <a href="mailto:office@cbmacademy.in" style="color:#072B57;font-weight:600;">office@cbmacademy.in</a> or WhatsApp <strong>+91 92115 83150</strong>.</li>
-            </ul>
-          </td></tr>
-        </table>
-        <p style="margin:0 0 10px;font-size:14px;color:#334155;line-height:1.65;">Thank you once again for choosing <strong>CBM Academy</strong>. We look forward to welcoming you to <strong>${esc(resolvedTitle)}</strong>!</p>
-        <p style="margin:0;font-size:14px;color:#072B57;line-height:1.6;">Warm regards,<br /><strong>Team CBM Academy</strong><br /><span style="font-size:12px;color:#64748B;">CBM Academy Digital Marketing Institute &bull; New Delhi</span></p>
-      </td>
-    </tr>
-    <tr>
-      <td style="background-color:#F8FAFC;padding:18px 24px;text-align:center;font-size:12px;color:#64748B;border-top:1px solid #E2E8F0;">
-        <p style="margin:0 0 4px;color:#072B57;font-weight:700;">CBM Academy Digital Marketing Institute</p>
-        <p style="margin:0;">E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025 &bull; office@cbmacademy.in &bull; +91 92115 83150</p>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
-
-        const emailText = [
-          `CBM ACADEMY — REGISTRATION CONFIRMED`,
-          ``,
-          `Dear ${recipientName},`,
-          `Thank you for registering with CBM Academy! Your payment of ${amountDisplay} has been confirmed and your registration for "${resolvedTitle}" is officially confirmed.`,
-          ``,
-          `Student Name: ${recipientName}`,
-          `Course / Webinar: ${resolvedTitle}`,
-          ...(resolvedHost ? [`Instructor / Host: ${resolvedHost}`] : []),
-          `Date: ${resolvedDate}`,
-          `Timing: ${resolvedTime}`,
-          `Duration: ${resolvedDuration}`,
-          `Venue / Mode: ${resolvedVenue || (resolvedMeetingUrl ? `Online Live Session (${resolvedMeetingUrl})` : 'Online Live Session (Link shared before start)')}`,
-          ...(resolvedMeetingUrl ? [`Online Meeting Link: ${resolvedMeetingUrl}`] : []),
-          `Payment Amount: ${amountDisplay} (Paid)`,
-          `Payment ID: ${paymentId}`,
-          `Reference ID: ${finalReference}`,
-          ``,
-          `Important Instructions:`,
-          `- Please join 10 minutes prior to the scheduled start time with a stable internet connection.`,
-          `- Keep your Reference ID (${finalReference}) and Payment ID (${paymentId}) saved for reference.`,
-          `- Support: office@cbmacademy.in | WhatsApp +91 92115 83150`,
-          ``,
-          `Thank you for choosing CBM Academy!`,
-          `Warm regards, Team CBM Academy`,
-        ].join('\n');
+        const emailPayload = buildRegistrationConfirmationEmail({
+          studentName: recipientName,
+          webinar: dynamicWebinar,
+          amountPaidInINR: paidAmountInINR,
+          paymentId,
+          registrationReference: finalReference,
+        });
 
         const emailRes = await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${resendApiKey}`,
+            'Idempotency-Key': `cbm-reg-confirm-${paymentId}`,
           },
           body: JSON.stringify({
             from: resendFromEmail,
             to: [recipientEmail],
             reply_to: 'office@cbmacademy.in',
-            subject: emailSubject,
-            html: emailHtml,
-            text: emailText,
+            subject: emailPayload.subject,
+            html: emailPayload.html,
+            text: emailPayload.text,
           }),
         });
-        if (emailRes.ok) {
+
+        const resendRaw = await emailRes.text();
+        let resendJson: Record<string, any> | null = null;
+        try {
+          resendJson = resendRaw ? JSON.parse(resendRaw) : null;
+        } catch {
+          resendJson = null;
+        }
+
+        const resendMessageId =
+          typeof resendJson?.id === 'string' && resendJson.id.trim() ? resendJson.id.trim() : null;
+
+        if (emailRes.ok && resendMessageId) {
           emailConfirmationSent = true;
+          emailConfirmationId = resendMessageId;
+          sentConfirmationPaymentIds.add(paymentId);
+
+          const emailSentAtIso = new Date().toISOString();
+          console.log(
+            '[verify-razorpay-payment] Registration confirmation email delivered via Resend:',
+            {
+              resendMessageId,
+              recipientEmail,
+              paymentId,
+              registrationReference: finalReference,
+            }
+          );
+
+          // Persist confirmation_email_sent_at ONLY after Resend confirms acceptance
+          if (supabaseUrl && sbHeaders) {
+            if (matchedRegRow?.id) {
+              try {
+                await fetch(
+                  `${supabaseUrl}/rest/v1/webinar_registrations?id=eq.${encodeURIComponent(String(matchedRegRow.id))}`,
+                  {
+                    method: 'PATCH',
+                    headers: sbHeaders,
+                    body: JSON.stringify({
+                      confirmation_email_sent_at: emailSentAtIso,
+                    }),
+                  }
+                );
+              } catch (markErr: any) {
+                console.error(
+                  '[verify-razorpay-payment] Failed to record confirmation_email_sent_at in webinar_registrations:',
+                  markErr?.message || markErr
+                );
+              }
+            }
+
+            if (matchedSubmissionId && updatedSubmissionFormData) {
+              try {
+                await fetch(
+                  `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(matchedSubmissionId)}`,
+                  {
+                    method: 'PATCH',
+                    headers: sbHeaders,
+                    body: JSON.stringify({
+                      form_data: {
+                        ...updatedSubmissionFormData,
+                        confirmation_email_sent_at: emailSentAtIso,
+                        confirmation_email_payment_id: paymentId,
+                        confirmation_email_id: resendMessageId,
+                      },
+                    }),
+                  }
+                );
+              } catch (markSubErr: any) {
+                console.error(
+                  '[verify-razorpay-payment] Failed to record confirmation_email_sent_at in website_submissions:',
+                  markSubErr?.message || markSubErr
+                );
+              }
+            }
+          }
+        } else {
+          emailConfirmationSent = false;
+          console.error('[verify-razorpay-payment] Resend email delivery failed:', {
+            status: emailRes.status,
+            statusText: emailRes.statusText,
+            response: resendJson || resendRaw || null,
+            recipientEmail,
+            paymentId,
+            registrationId: registrationId || null,
+          });
         }
       } catch (emailErr: any) {
-        console.warn('[verify-razorpay-payment] Confirmation email notice:', emailErr?.message || emailErr);
+        emailConfirmationSent = false;
+        console.error('[verify-razorpay-payment] Resend email request error:', {
+          message: emailErr?.message || String(emailErr),
+          recipientEmail,
+          paymentId,
+          registrationId: registrationId || null,
+        });
       }
     }
 
@@ -602,13 +1051,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
       registrationStatus: 'approved',
       ...(typeof paidAmountPaise === 'number' ? { amount: paidAmountPaise } : {}),
       ...(paidAmountInINR > 0 ? { amountInINR: paidAmountInINR } : {}),
-      webinarTitle: resolvedTitle,
-      date: resolvedDate,
-      time: resolvedTime,
-      duration: resolvedDuration,
-      meetingUrl: resolvedMeetingUrl,
-      whatsappGroupUrl: resolvedWhatsappUrl,
+      ...(dynamicWebinar.title ? { webinarTitle: dynamicWebinar.title } : {}),
+      ...(dynamicWebinar.date ? { date: dynamicWebinar.date } : {}),
+      ...(dynamicWebinar.startTime ? { time: dynamicWebinar.startTime } : {}),
+      ...(dynamicWebinar.duration ? { duration: dynamicWebinar.duration } : {}),
+      meetingUrl: dynamicWebinar.meetingUrl,
+      whatsappGroupUrl: dynamicWebinar.whatsappGroupUrl,
       emailConfirmationSent,
+      ...(emailConfirmationId ? { emailConfirmationId } : {}),
+      ...(emailConfirmationDuplicatePrevented
+        ? { emailConfirmationDuplicatePrevented: true }
+        : {}),
     });
   } catch (err: any) {
     console.error('[verify-razorpay-payment] Error:', err?.message || err);
