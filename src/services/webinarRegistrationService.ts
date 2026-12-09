@@ -4,7 +4,7 @@ import {
   getFreshAdminToken,
   notifyAdminSessionExpired,
 } from './adminService';
-
+import { supabase } from '../lib/supabase';
 declare global {
   interface Window {
     Razorpay?: any;
@@ -293,17 +293,33 @@ export async function recordWebinarPaymentFailure(params: {
 /**
  * Verify Razorpay Payment Server-Side
  */
-export async function verifyPaidWebinarPayment(data: PaymentVerificationParams) {
-  return await safeFetchJson(
-    '/api/webinars/verify-payment',
+
+export async function verifyPaidWebinarPayment(
+  data: PaymentVerificationParams
+) {
+  const { data: result, error } = await supabase.functions.invoke(
+    'verify-razorpay-payment',
     {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    },
-    'Payment verification failed.'
+      body: data,
+    }
   );
+
+  if (error) {
+    console.error('[Payment Verification Error]', error);
+    throw new Error(
+      'Unable to verify payment. Please contact support before trying to pay again.'
+    );
+  }
+
+  if (!result?.success || !result?.verified) {
+    throw new Error(
+      result?.message || 'Payment verification failed. Please contact support.'
+    );
+  }
+
+  return result;
 }
+
 
 /**
  * Dynamically load Razorpay SDK if not already loaded
