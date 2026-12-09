@@ -252,28 +252,15 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
           return Number.isFinite(returnedPaise) && returnedPaise === expectedAmountInPaise;
         };
 
-        // If the primary endpoint failed or returned a mismatched order amount, try the server order route
-        if (!orderRes.ok || !isOrderAmountMatching(orderData)) {
-          try {
-            const fallbackAttempt = await requestOrder('/api/webinars/create-order');
-            if (fallbackAttempt.res.ok && isOrderAmountMatching(fallbackAttempt.data)) {
-              orderRes = fallbackAttempt.res;
-              orderData = fallbackAttempt.data;
-            }
-          } catch {
-            // Keep primary response for accurate error reporting below
-          }
-        }
+      // Use Supabase Edge Function only. Do not use the old API route.
+if (!orderRes.ok || !isOrderAmountMatching(orderData)) {
+  throw new Error(
+    orderData?.message ||
+    'Unable to create a secure payment order. Please try again.'
+  );
+ }
 
-        if (!orderRes.ok || !orderData?.success || !orderData?.orderId) {
-          const errMsg =
-            orderData?.message ||
-            orderData?.error?.description ||
-            (orderRes.status === 400
-              ? 'Please verify your registration details and try again.'
-              : 'Failed to initiate secure payment order. Please try again.');
-          throw new Error(errMsg);
-        }
+        
 
         const returnedAmountInPaise = Number(orderData.amount);
         if (!Number.isFinite(returnedAmountInPaise) || returnedAmountInPaise !== expectedAmountInPaise) {
