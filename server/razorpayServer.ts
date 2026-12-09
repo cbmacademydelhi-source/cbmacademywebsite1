@@ -107,7 +107,16 @@ export interface VerifyPaymentParams {
 }
 
 export function verifyPaymentSignature({ orderId, paymentId, signature }: VerifyPaymentParams): boolean {
-  if (!orderId || !paymentId || !signature) {
+  const cleanOrderId = String(orderId || '').trim();
+  const cleanPaymentId = String(paymentId || '').trim();
+  const cleanSignature = String(signature || '').trim().toLowerCase();
+
+  if (!cleanOrderId || !cleanPaymentId || !cleanSignature) {
+    return false;
+  }
+
+  // Razorpay HMAC-SHA256 hex digest is always 64 lowercase hex characters
+  if (!/^[a-f0-9]{64}$/.test(cleanSignature)) {
     return false;
   }
 
@@ -118,14 +127,15 @@ export function verifyPaymentSignature({ orderId, paymentId, signature }: Verify
   }
 
   try {
-    const body = `${orderId}|${paymentId}`;
+    const body = `${cleanOrderId}|${cleanPaymentId}`;
     const expectedSignature = crypto
       .createHmac('sha256', keySecret)
-      .update(body.toString())
-      .digest('hex');
+      .update(body, 'utf8')
+      .digest('hex')
+      .toLowerCase();
 
-    const expectedBuffer = Buffer.from(expectedSignature, 'utf8');
-    const signatureBuffer = Buffer.from(signature, 'utf8');
+    const expectedBuffer = Buffer.from(expectedSignature, 'hex');
+    const signatureBuffer = Buffer.from(cleanSignature, 'hex');
 
     if (expectedBuffer.length !== signatureBuffer.length) {
       return false;

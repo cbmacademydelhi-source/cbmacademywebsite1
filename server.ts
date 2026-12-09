@@ -471,10 +471,10 @@ function formatWebinarSchedule(
   fallbackTime?: string,
   fallbackDuration?: string
 ) {
-  let date = (fallbackDate || webinar?.display_date || webinar?.date || '').trim();
-  let time = (fallbackTime || webinar?.display_time || (webinar as any)?.time || '').trim();
+  let date = (webinar?.display_date || webinar?.date || '').trim();
+  let time = (webinar?.display_time || (webinar as any)?.time || '').trim();
   const durationMinutes = Number(webinar?.duration_minutes) || 60;
-  const duration = (fallbackDuration || (webinar as any)?.duration || `${durationMinutes} mins`).trim();
+  const duration = ((webinar as any)?.duration || fallbackDuration || `${durationMinutes} mins`).trim();
 
   if ((!date || !time) && webinar?.start_datetime) {
     try {
@@ -505,8 +505,8 @@ function formatWebinarSchedule(
   }
 
   return {
-    date: date || 'Upcoming Live Masterclass',
-    time: time || '6:00 PM IST',
+    date: date || (fallbackDate || '').trim() || 'Upcoming Live Masterclass',
+    time: time || (fallbackTime || '').trim() || '6:00 PM IST',
     duration,
     durationMinutes,
     startDatetime: webinar?.start_datetime || null,
@@ -523,27 +523,65 @@ function getSupabaseEdgeBaseUrl(): string {
     .replace(/\/+$/, '');
 }
 
+function getSupabasePublicApiKey(): string {
+  return (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    'sb_publishable_sO0rnN9MJzQmBiq-Lm6p3w_EAYKjVOb'
+  ).trim();
+}
+
 async function verifyPaymentViaSupabaseEdgeFunction(payload: {
   razorpay_order_id: string;
   razorpay_payment_id: string;
   razorpay_signature: string;
+  expected_order_id?: string;
+  expected_amount_paise?: number;
   registrationId?: string;
   webinarId?: string;
-}): Promise<{ available: boolean; verified: boolean; paidAmountPaise?: number; message?: string }> {
+  amount?: number;
+}): Promise<{
+  available: boolean;
+  verified: boolean;
+  paidAmountPaise?: number;
+  code?: string;
+  message?: string;
+}> {
   try {
     const edgeUrl = `${getSupabaseEdgeBaseUrl()}/functions/v1/verify-razorpay-payment`;
+    const publicApiKey = getSupabasePublicApiKey();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (publicApiKey) {
+      headers.apikey = publicApiKey;
+    }
+
     const res = await fetch(edgeUrl, {
       method: 'POST',
-      signal: AbortSignal.timeout(6000),
-      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      headers,
       body: JSON.stringify(payload),
     });
 
-    if (res.status === 404) {
-      return { available: false, verified: false };
+    const data = await res.json().catch(() => null);
+
+    // 404 (not deployed), 401/403 (JWT gate), or 5xx (missing secret / transient error)
+    // mean the verification endpoint itself is unavailable — NOT an invalid payment signature.
+    if (res.status === 404 || res.status === 401 || res.status === 403 || res.status >= 500) {
+      console.warn(
+        `[Server] Supabase verify-razorpay-payment edge unavailable (HTTP ${res.status}):`,
+        data?.message || data?.code || res.statusText
+      );
+      return {
+        available: false,
+        verified: false,
+        code: res.status === 404 ? 'EDGE_FUNCTION_NOT_DEPLOYED' : data?.code || 'VERIFICATION_UNAVAILABLE',
+        message: data?.message,
+      };
     }
 
-    const data = await res.json().catch(() => null);
     if (res.ok && data?.success && data?.verified !== false) {
       return {
         available: true,
@@ -555,11 +593,12 @@ async function verifyPaymentViaSupabaseEdgeFunction(payload: {
     return {
       available: true,
       verified: false,
-      message: data?.message || 'Payment signature verification failed.',
+      code: data?.code || 'INVALID_SIGNATURE',
+      message: data?.message || 'Payment verification failed. Invalid transaction signature.',
     };
   } catch (err: any) {
     console.warn('[Server] Supabase verify-razorpay-payment edge check notice:', err?.message || err);
-    return { available: false, verified: false };
+    return { available: false, verified: false, code: 'EDGE_UNREACHABLE' };
   }
 }
 
@@ -1317,6 +1356,8 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature,
+      expected_order_id,
+      orderId,
       registrationId,
       email,
       fullName,
@@ -1332,21 +1373,49 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       whatsappUpdatesConsent,
     } = req.body;
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    const cleanOrderId = String(razorpay_order_id || '').trim();
+    const cleanExpectedOrderId = String(expected_order_id || orderId || '').trim();
+    const cleanPaymentId = String(razorpay_payment_id || '').trim();
+    const cleanSignature = String(razorpay_signature || '').trim().toLowerCase();
+    const contactPhone = String(whatsappNumber || phone || '').trim();
+
+    if (!cleanOrderId || !cleanPaymentId || !cleanSignature) {
       return res.status(400).json({
         success: false,
+        code: 'MISSING_PARAMETERS',
         message: 'Incomplete payment credentials for verification.',
       });
     }
 
-    const cleanOrderId = String(razorpay_order_id).trim();
-    const cleanPaymentId = String(razorpay_payment_id).trim();
-    const cleanSignature = String(razorpay_signature).trim();
-    const contactPhone = String(whatsappNumber || phone || '').trim();
+    // Ensure the exact same Razorpay Order ID is used from creation through verification
+    if (cleanExpectedOrderId && cleanExpectedOrderId !== cleanOrderId) {
+      console.error(
+        `[Server] Order ID mismatch: received ${cleanOrderId}, expected ${cleanExpectedOrderId}`
+      );
+      return res.status(400).json({
+        success: false,
+        code: 'ORDER_ID_MISMATCH',
+        message: 'Payment verification failed. Razorpay Order ID mismatch.',
+      });
+    }
 
     const existingReg =
       (registrationId ? await getRegistrationByIdOrRef(String(registrationId)) : null) ||
       (await getRegistrationByIdOrRef(cleanOrderId));
+
+    if (
+      existingReg?.razorpay_order_id &&
+      existingReg.razorpay_order_id.trim() !== cleanOrderId
+    ) {
+      console.error(
+        `[Server] Stored Order ID mismatch for registration ${existingReg.id}: stored ${existingReg.razorpay_order_id}, received ${cleanOrderId}`
+      );
+      return res.status(400).json({
+        success: false,
+        code: 'ORDER_ID_MISMATCH',
+        message: 'Payment verification failed. Razorpay Order ID does not match your registration.',
+      });
+    }
 
     const resolvedWebinarId =
       (typeof webinarId === 'string' && webinarId.trim()) ||
@@ -1374,10 +1443,12 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
     if (authoritativeExpectedPrice <= 0) {
       return res.status(400).json({
         success: false,
+        code: 'INVALID_AMOUNT',
         message: 'Could not verify the webinar fee amount for this payment.',
       });
     }
 
+    const expectedAmountPaise = Math.round(authoritativeExpectedPrice * 100);
     let verifiedPaidPrice = authoritativeExpectedPrice;
 
     // Cryptographic Razorpay Signature Verification (Server-side HMAC-SHA256)
@@ -1393,6 +1464,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
         await markRegistrationPaymentFailed(registrationId || cleanOrderId);
         return res.status(400).json({
           success: false,
+          code: 'INVALID_SIGNATURE',
           message: 'Payment verification failed. Invalid transaction signature.',
         });
       }
@@ -1406,6 +1478,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
               await markRegistrationPaymentFailed(registrationId || cleanOrderId);
               return res.status(400).json({
                 success: false,
+                code: 'ORDER_ID_MISMATCH',
                 message: 'Payment verification failed. Order ID mismatch.',
               });
             }
@@ -1413,18 +1486,19 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
               await markRegistrationPaymentFailed(registrationId || cleanOrderId);
               return res.status(400).json({
                 success: false,
+                code: 'PAYMENT_NOT_CAPTURED',
                 message: `Payment status is "${rzpPayment.status}" and could not be confirmed.`,
               });
             }
             const paidPaise = Number(rzpPayment.amount || 0);
-            const expectedPaise = Math.round(authoritativeExpectedPrice * 100);
-            if (paidPaise > 0 && paidPaise !== expectedPaise) {
+            if (paidPaise > 0 && paidPaise !== expectedAmountPaise) {
               console.error(
-                `[Server] Payment amount mismatch for ${cleanPaymentId}: paid ${paidPaise} paise vs expected ${expectedPaise} paise`
+                `[Server] Payment amount mismatch for ${cleanPaymentId}: paid ${paidPaise} paise vs expected ${expectedAmountPaise} paise`
               );
               await markRegistrationPaymentFailed(registrationId || cleanOrderId);
               return res.status(400).json({
                 success: false,
+                code: 'AMOUNT_MISMATCH',
                 message: 'Payment verification failed due to amount mismatch.',
               });
             }
@@ -1442,8 +1516,11 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
         razorpay_order_id: cleanOrderId,
         razorpay_payment_id: cleanPaymentId,
         razorpay_signature: cleanSignature,
+        expected_order_id: cleanExpectedOrderId || cleanOrderId,
+        expected_amount_paise: expectedAmountPaise,
         registrationId: registrationId ? String(registrationId) : undefined,
         webinarId: resolvedWebinarId || undefined,
+        amount: authoritativeExpectedPrice,
       });
 
       if (edgeCheck.available) {
@@ -1451,15 +1528,16 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
           await markRegistrationPaymentFailed(registrationId || cleanOrderId);
           return res.status(400).json({
             success: false,
+            code: edgeCheck.code || 'INVALID_SIGNATURE',
             message: edgeCheck.message || 'Payment verification failed. Invalid transaction signature.',
           });
         }
         if (typeof edgeCheck.paidAmountPaise === 'number' && edgeCheck.paidAmountPaise > 0) {
-          const expectedPaise = Math.round(authoritativeExpectedPrice * 100);
-          if (edgeCheck.paidAmountPaise !== expectedPaise) {
+          if (edgeCheck.paidAmountPaise !== expectedAmountPaise) {
             await markRegistrationPaymentFailed(registrationId || cleanOrderId);
             return res.status(400).json({
               success: false,
+              code: 'AMOUNT_MISMATCH',
               message: 'Payment verification failed due to amount mismatch.',
             });
           }
@@ -1490,9 +1568,13 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
         return res.status(503).json({
           success: false,
           code: 'VERIFICATION_UNAVAILABLE',
+          reason: edgeCheck.code || 'SECRET_NOT_CONFIGURED',
           paymentId: cleanPaymentId,
+          orderId: cleanOrderId,
           message:
-            'Payment received by Razorpay, but server-side signature verification could not run because RAZORPAY_KEY_SECRET is not configured on the verification endpoint. Please share your Payment ID with CBM Academy admissions so your seat can be confirmed immediately.',
+            edgeCheck.code === 'EDGE_FUNCTION_NOT_DEPLOYED'
+              ? 'Payment received by Razorpay, but the Supabase Edge Function "verify-razorpay-payment" is not deployed yet and RAZORPAY_KEY_SECRET is not set on this server. Please deploy verify-razorpay-payment or configure RAZORPAY_KEY_SECRET.'
+              : 'Payment received by Razorpay, but server-side signature verification is currently unavailable. Please share your Payment ID with CBM Academy admissions so your seat can be confirmed immediately.',
         });
       }
     }
@@ -1548,8 +1630,10 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       recipientName: (fullName || reg?.full_name || 'Attendee').trim(),
       recipientPhone: contactPhone || reg?.whatsapp_number || reg?.phone || '',
       webinarId: reg?.webinar_id || resolvedWebinarId,
-      webinarTitle: reg?.webinar_title || webinar?.title || webinarTitle || 'Paid Masterclass',
+      webinarTitle: webinar?.title || reg?.webinar_title || webinarTitle || 'Paid Masterclass',
       webinarDescription: webinar?.description || '',
+      host: (webinar as any)?.host || undefined,
+      venue: (webinar as any)?.venue || (webinar as any)?.location || undefined,
       date: schedule.date,
       time: schedule.time,
       duration: schedule.duration,
@@ -1769,8 +1853,10 @@ app.post('/api/webinars/webhook', async (req, res) => {
           recipientName: confirmedReg.full_name,
           recipientPhone: confirmedReg.whatsapp_number || confirmedReg.phone || '',
           webinarId: confirmedReg.webinar_id,
-          webinarTitle: confirmedReg.webinar_title || webinar?.title || 'Paid Masterclass',
+          webinarTitle: webinar?.title || confirmedReg.webinar_title || 'Paid Masterclass',
           webinarDescription: webinar?.description || '',
+          host: (webinar as any)?.host || undefined,
+          venue: (webinar as any)?.venue || (webinar as any)?.location || undefined,
           date: schedule.date,
           time: schedule.time,
           duration: schedule.duration,

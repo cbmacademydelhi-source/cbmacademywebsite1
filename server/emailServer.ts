@@ -11,6 +11,8 @@ export interface WebinarEmailDetails {
   webinarId: string;
   webinarTitle: string;
   webinarDescription?: string;
+  host?: string;
+  venue?: string;
   date?: string;
   time?: string;
   duration?: string;
@@ -27,10 +29,32 @@ export type ReminderType = '24h_before' | '1h_before' | '15m_before' | 'post_web
 
 const CBM_WHATSAPP_NUMBER = '919211583150';
 
-const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
-const RESEND_FROM_EMAIL = process.env.RESEND_FROM_EMAIL || 'CBM Academy <onboarding@resend.dev>';
-const WEB3FORMS_KEY =
-  process.env.VITE_WEB3FORMS_ACCESS_KEY || '4a2c0a81-481c-4274-a599-cc3f97947c19';
+function getResendApiKey(): string {
+  return (process.env.RESEND_API_KEY || '').trim();
+}
+
+function getResendFromEmail(): string {
+  return (process.env.RESEND_FROM_EMAIL || 'CBM Academy <onboarding@resend.dev>').trim();
+}
+
+function getWeb3FormsKey(): string {
+  return (
+    process.env.VITE_WEB3FORMS_ACCESS_KEY || '4a2c0a81-481c-4274-a599-cc3f97947c19'
+  ).trim();
+}
+
+function formatInr(amount: number): string {
+  const num = Number(amount);
+  if (!Number.isFinite(num) || num <= 0) return '₹0';
+  return Number.isInteger(num) ? `₹${num.toLocaleString('en-IN')}` : `₹${num.toFixed(2)}`;
+}
+
+function formatTimeWithIst(time?: string): string {
+  const clean = (time || '').trim();
+  if (!clean) return 'To be announced (IST)';
+  if (/\bIST\b/i.test(clean) || /calendar/i.test(clean)) return clean;
+  return `${clean} IST`;
+}
 
 function escapeHtml(value: unknown): string {
   return String(value ?? '')
@@ -154,14 +178,14 @@ export function buildWhatsAppConfirmationUrl(
           `Hi CBM Academy! I just confirmed my seat for "${details.webinarTitle}".`,
           `Name: ${details.recipientName}`,
           `Ref ID: ${details.registrationReference}`,
-          ...(isPaid && details.paymentId ? [`Payment ID: ${details.paymentId} (₹${details.amount} Verified)`] : []),
+          ...(isPaid && details.paymentId ? [`Payment ID: ${details.paymentId} (${formatInr(details.amount)} Verified)`] : []),
           `Schedule: ${sessionDate} • ${sessionTime}`,
           `Please keep me updated with reminders and the live joining link.`,
         ]
       : [
           `Hi ${details.recipientName}, your registration for "${details.webinarTitle}" with CBM Academy is CONFIRMED!`,
           `Ref ID: ${details.registrationReference}`,
-          ...(isPaid ? [`Payment Verified: ₹${details.amount}${details.paymentId ? ` (${details.paymentId})` : ''}`] : ['Access: Free Masterclass']),
+          ...(isPaid ? [`Payment Verified: ${formatInr(details.amount)}${details.paymentId ? ` (${details.paymentId})` : ''}`] : ['Access: Free Masterclass']),
           `Schedule: ${sessionDate} • ${sessionTime}`,
           ...(safeMeeting ? [`Live Joining Link: ${safeMeeting}`] : ['Joining Link: Will be shared 15 mins before the session.']),
           ...(safeGroup ? [`WhatsApp Community: ${safeGroup}`] : []),
@@ -236,17 +260,19 @@ export async function sendWhatsAppNotification(
 }
 
 /**
- * Dispatch Branded HTML Webinar Confirmation Email
+ * Dispatch Branded CBM Academy Registration Confirmation Email
  */
 export async function sendWebinarConfirmationEmail(
   details: WebinarEmailDetails
 ): Promise<{ success: boolean; messageId?: string; message: string }> {
   const isPaid = details.registrationType === 'paid';
-  const amountFormatted = isPaid ? `₹${details.amount}` : 'FREE';
-  const sessionDate = details.date || 'Upcoming Live Masterclass';
-  const sessionTime = details.time || 'Check your calendar invite';
-  const sessionDuration = details.duration || '60 Minutes';
+  const amountFormatted = isPaid ? formatInr(details.amount) : 'FREE';
+  const sessionDate = (details.date || '').trim() || 'Upcoming Live Session';
+  const sessionTime = formatTimeWithIst(details.time);
+  const sessionDuration = (details.duration || '').trim() || '60 Minutes';
   const refCode = details.registrationReference || `CBM-WEB-${Date.now().toString(36).toUpperCase()}`;
+  const cleanVenue = (details.venue || '').trim();
+  const cleanHost = (details.host || '').trim();
 
   const gCalUrl = generateGoogleCalendarUrl(
     details.webinarTitle,
@@ -262,8 +288,13 @@ export async function sendWebinarConfirmationEmail(
   const safeSubject = escapeHtml(subject);
   const safeName = escapeHtml(details.recipientName);
   const safeTitle = escapeHtml(details.webinarTitle);
-  const safeDescription = details.webinarDescription ? escapeHtml(details.webinarDescription) : '';
+  const safeDescriptionHtml = details.webinarDescription
+    ? escapeHtml(details.webinarDescription).replace(/\r?\n/g, '<br />')
+    : '';
+  const safeHost = cleanHost ? escapeHtml(cleanHost) : '';
+  const safeVenue = cleanVenue ? escapeHtml(cleanVenue) : '';
   const safeRefCode = escapeHtml(refCode);
+  const safePaymentId = details.paymentId ? escapeHtml(details.paymentId) : '';
   const safeSessionDate = escapeHtml(sessionDate);
   const safeSessionTime = escapeHtml(sessionTime);
   const safeSessionDuration = escapeHtml(sessionDuration);
@@ -272,146 +303,260 @@ export async function sendWebinarConfirmationEmail(
   const safeWhatsappGroupUrl = safeHttpUrl(details.whatsappGroupUrl);
   const safeGCalUrl = safeHttpUrl(gCalUrl) || 'https://calendar.google.com';
 
+  const venueDisplayHtml = safeVenue
+    ? safeVenue
+    : safeMeetingUrl
+    ? 'Online Live Session'
+    : 'Online Live Session (Joining link will be sent before start)';
+
+  const venueDisplayText = cleanVenue
+    ? cleanVenue
+    : safeMeetingUrl
+    ? `Online Live Session (${safeMeetingUrl})`
+    : 'Online Live Session (Joining link will be shared 15 mins prior to start)';
+
   const htmlBody = `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${safeSubject}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #F8FAFC; color: #072B57; margin: 0; padding: 24px 12px; }
-    .card { max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 14px; border: 1px solid #E2E8F0; overflow: hidden; box-shadow: 0 4px 12px rgba(7, 43, 87, 0.05); }
-    .header { background: #072B57; padding: 28px 24px; text-align: center; color: #ffffff; }
-    .header h1 { margin: 0 0 6px; font-size: 22px; font-weight: 800; letter-spacing: -0.5px; }
-    .header p { margin: 0; color: #FED7AA; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; }
-    .content { padding: 28px 24px; }
-    .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; }
-    .badge-free { background: #ECFDF5; color: #059669; border: 1px solid #A7F3D0; }
-    .badge-paid { background: #FFF5EC; color: #FF6B00; border: 1px solid #FED7AA; }
-    .details-box { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 18px; margin: 20px 0; }
-    .detail-row { display: flex; justify-content: space-between; padding: 6px 0; font-size: 13px; border-bottom: 1px dashed #E2E8F0; }
-    .detail-row:last-child { border-bottom: none; }
-    .detail-label { color: #64748B; font-weight: 500; }
-    .detail-value { color: #072B57; font-weight: 700; text-align: right; }
-    .btn { display: inline-block; padding: 12px 22px; border-radius: 8px; font-size: 13px; font-weight: 700; text-decoration: none; margin: 6px 4px 6px 0; text-align: center; }
-    .btn-primary { background: #FF6B00; color: #ffffff !important; }
-    .btn-secondary { background: #072B57; color: #ffffff !important; }
-    .btn-wa { background: #25D366; color: #ffffff !important; }
-    .btn-outline { background: #ffffff; color: #072B57 !important; border: 1px solid #CBD5E1; }
-    .footer { background: #F1F5F9; padding: 20px 24px; text-align: center; font-size: 12px; color: #64748B; border-top: 1px solid #E2E8F0; }
-  </style>
 </head>
-<body>
-  <div class="card">
-    <div class="header">
-      <p>CBM Academy • Delhi</p>
-      <h1>Webinar Registration Confirmed</h1>
-    </div>
-    
-    <div class="content">
-      <p style="font-size: 15px; margin-top: 0;">Hi <strong>${safeName}</strong>,</p>
-      <p style="font-size: 14px; color: #475569; line-height: 1.5;">
-        Your seat has been successfully reserved for our live masterclass. We’re excited to have you join us for an intensive, practical learning session!
-      </p>
-
-      <div style="margin: 16px 0;">
-        <span class="badge ${isPaid ? 'badge-paid' : 'badge-free'}">${isPaid ? 'PAID WEBINAR' : 'FREE MASTERCLASS'}</span>
-        <h2 style="font-size: 18px; color: #072B57; margin: 10px 0 6px;">${safeTitle}</h2>
-        ${safeDescription ? `<p style="font-size: 13px; color: #64748B; margin: 0 0 12px;">${safeDescription}</p>` : ''}
-      </div>
-
-      <div class="details-box">
-        <div class="detail-row">
-          <span class="detail-label">Reference ID:</span>
-          <span class="detail-value" style="font-family: monospace; color: #FF6B00;">${safeRefCode}</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Date:</span>
-          <span class="detail-value">${safeSessionDate}</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Time:</span>
-          <span class="detail-value">${safeSessionTime} (IST)</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Duration:</span>
-          <span class="detail-value">${safeSessionDuration}</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Registration Type:</span>
-          <span class="detail-value">${isPaid ? `Paid (${safeAmountFormatted} • Verified)` : 'Free Masterclass'}</span>
-        </div>
-        ${isPaid && details.paymentId ? `
-        <div class="detail-row">
-          <span class="detail-label">Payment ID:</span>
-          <span class="detail-value" style="font-family: monospace;">${escapeHtml(details.paymentId)}</span>
-        </div>
-        ` : ''}
-        ${safeMeetingUrl ? `
-        <div class="detail-row">
-          <span class="detail-label">Meeting Link:</span>
-          <span class="detail-value"><a href="${escapeHtml(safeMeetingUrl)}" style="color: #2563EB;">Join Live Room</a></span>
-        </div>
-        ` : `
-        <div class="detail-row">
-          <span class="detail-label">Joining Link:</span>
-          <span class="detail-value" style="color: #64748B;">Dispatched 15 mins prior to start</span>
-        </div>
-        `}
-      </div>
-
-      <div style="margin: 24px 0 16px; text-align: center;">
-        ${safeWhatsappGroupUrl ? `
-          <a href="${escapeHtml(safeWhatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-wa">
-            💬 Join WhatsApp Group
-          </a>
-        ` : ''}
-
-        <a href="${escapeHtml(safeGCalUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
-          📅 Add to Google Calendar
-        </a>
-
-        ${safeMeetingUrl ? `
-          <a href="${escapeHtml(safeMeetingUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
-            🚀 Join Meeting
-          </a>
-        ` : ''}
-      </div>
-
-      <div style="background: #FFF5EC; border-left: 4px solid #FF6B00; padding: 12px 14px; border-radius: 4px; margin-top: 20px;">
-        <p style="margin: 0; font-size: 12px; color: #7C2D12; line-height: 1.4;">
-          <strong>Tip:</strong> Log in 5 minutes early with a stable internet connection. We will host a live Q&A session at the conclusion of the workshop.
+<body style="margin:0; padding:24px 12px; background-color:#F1F5F9; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color:#0F172A;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px; margin:0 auto; background-color:#FFFFFF; border-radius:14px; border:1px solid #E2E8F0; overflow:hidden; box-shadow:0 4px 16px rgba(7, 43, 87, 0.06);">
+    <!-- Header -->
+    <tr>
+      <td style="background-color:#072B57; padding:30px 28px; text-align:center;">
+        <p style="margin:0 0 8px; color:#FED7AA; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:1.4px;">
+          CBM Academy &bull; New Delhi
         </p>
-      </div>
-    </div>
+        <h1 style="margin:0 0 10px; color:#FFFFFF; font-size:24px; font-weight:800; letter-spacing:-0.4px; line-height:1.25;">
+          Registration Successful!
+        </h1>
+        <span style="display:inline-block; padding:5px 14px; border-radius:999px; background-color:#10B981; color:#FFFFFF; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:0.6px;">
+          ${isPaid ? 'Payment Confirmed &bull; Seat Reserved' : 'Seat Reserved &bull; Free Access'}
+        </span>
+      </td>
+    </tr>
 
-    <div class="footer">
-      <p style="margin: 0 0 6px;"><strong>CBM Academy Digital Marketing Institute</strong></p>
-      <p style="margin: 0 0 8px;">E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025 • office@cbmacademy.in • +91 92115 83150</p>
-      <p style="margin: 0; font-size: 11px; color: #94A3B8;">
-        You received this because you registered for a masterclass on cbmacademy.in.
-      </p>
-    </div>
-  </div>
+    <!-- Body -->
+    <tr>
+      <td style="padding:28px 28px 24px;">
+        <p style="margin:0 0 12px; font-size:15px; color:#072B57; line-height:1.5;">
+          Dear <strong>${safeName}</strong>,
+        </p>
+        <p style="margin:0 0 20px; font-size:14px; color:#475569; line-height:1.65;">
+          Thank you for registering with <strong>CBM Academy</strong>! ${
+            isPaid
+              ? `Your payment of <strong>${safeAmountFormatted}</strong> has been received and your registration for <strong>${safeTitle}</strong> is officially confirmed.`
+              : `Your registration for <strong>${safeTitle}</strong> is officially confirmed.`
+          } Below are your complete session and registration details.
+        </p>
+
+        <!-- Program Title Banner -->
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFF7ED; border:1px solid #FED7AA; border-radius:10px; margin-bottom:20px;">
+          <tr>
+            <td style="padding:16px 18px;">
+              <p style="margin:0 0 4px; font-size:11px; font-weight:800; color:#EA580C; text-transform:uppercase; letter-spacing:0.8px;">
+                Selected Course / Webinar
+              </p>
+              <h2 style="margin:0; font-size:18px; font-weight:800; color:#072B57; line-height:1.35;">
+                ${safeTitle}
+              </h2>
+              ${safeHost ? `<p style="margin:6px 0 0; font-size:12px; color:#64748B;">Instructor / Host: <strong style="color:#072B57;">${safeHost}</strong></p>` : ''}
+            </td>
+          </tr>
+        </table>
+
+        <!-- Structured Summary Table -->
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:10px; margin-bottom:22px;">
+          <tr>
+            <td style="padding:14px 18px 6px;">
+              <p style="margin:0; font-size:11px; font-weight:800; color:#64748B; text-transform:uppercase; letter-spacing:0.8px;">
+                Registration &amp; Payment Summary
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:6px 18px 14px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:13px; border-collapse:collapse;">
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0; width:42%;">Student Name</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">${safeName}</td>
+                </tr>
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Registration Status</td>
+                  <td style="padding:8px 0; color:#059669; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">Confirmed</td>
+                </tr>
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Reference ID</td>
+                  <td style="padding:8px 0; color:#EA580C; font-weight:700; font-family:monospace; text-align:right; border-bottom:1px dashed #E2E8F0;">${safeRefCode}</td>
+                </tr>
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Date</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">${safeSessionDate}</td>
+                </tr>
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Timing</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">${safeSessionTime}</td>
+                </tr>
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Duration</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">${safeSessionDuration}</td>
+                </tr>
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Venue / Mode</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">${venueDisplayHtml}</td>
+                </tr>
+                ${safeMeetingUrl ? `
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; border-bottom:1px dashed #E2E8F0;">Online Meeting Link</td>
+                  <td style="padding:8px 0; font-weight:700; text-align:right; border-bottom:1px dashed #E2E8F0;">
+                    <a href="${escapeHtml(safeMeetingUrl)}" target="_blank" rel="noopener noreferrer" style="color:#2563EB; text-decoration:underline; word-break:break-all;">Join Live Session</a>
+                  </td>
+                </tr>
+                ` : ''}
+                <tr>
+                  <td style="padding:8px 0; color:#64748B; ${isPaid && safePaymentId ? 'border-bottom:1px dashed #E2E8F0;' : ''}">Payment Amount</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:800; text-align:right; ${isPaid && safePaymentId ? 'border-bottom:1px dashed #E2E8F0;' : ''}">${isPaid ? `${safeAmountFormatted} (Paid)` : 'FREE'}</td>
+                </tr>
+                ${isPaid && safePaymentId ? `
+                <tr>
+                  <td style="padding:8px 0; color:#64748B;">Payment ID</td>
+                  <td style="padding:8px 0; color:#072B57; font-weight:700; font-family:monospace; text-align:right;">${safePaymentId}</td>
+                </tr>
+                ` : ''}
+              </table>
+            </td>
+          </tr>
+        </table>
+
+        <!-- Action Buttons -->
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;">
+          <tr>
+            <td align="center">
+              ${safeMeetingUrl ? `
+                <a href="${escapeHtml(safeMeetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 22px; margin:4px; background-color:#FF6B00; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">
+                  Join Live Session
+                </a>
+              ` : ''}
+              <a href="${escapeHtml(safeGCalUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 22px; margin:4px; background-color:#072B57; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">
+                Add to Google Calendar
+              </a>
+              ${safeWhatsappGroupUrl ? `
+                <a href="${escapeHtml(safeWhatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 22px; margin:4px; background-color:#16A34A; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">
+                  Join WhatsApp Group
+                </a>
+              ` : ''}
+            </td>
+          </tr>
+        </table>
+
+        <!-- Important Instructions & Details -->
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFBEB; border:1px solid #FDE68A; border-left:4px solid #FF6B00; border-radius:8px; margin-bottom:22px;">
+          <tr>
+            <td style="padding:16px 18px;">
+              <p style="margin:0 0 8px; font-size:13px; font-weight:800; color:#072B57; text-transform:uppercase; letter-spacing:0.5px;">
+                Important Instructions &amp; Details
+              </p>
+              ${safeDescriptionHtml ? `<p style="margin:0 0 10px; font-size:12.5px; color:#334155; line-height:1.55;">${safeDescriptionHtml}</p>` : ''}
+              <ul style="margin:0; padding-left:18px; font-size:12.5px; color:#475569; line-height:1.65;">
+                <li>Please join at least <strong>10 minutes prior</strong> to the scheduled start time with a stable internet connection.</li>
+                <li>Save your Reference ID (<strong>${safeRefCode}</strong>)${isPaid && safePaymentId ? ` and Payment ID (<strong>${safePaymentId}</strong>)` : ''} for your records and quick support.</li>
+                <li>${safeMeetingUrl ? 'Use the <strong>Join Live Session</strong> link above to enter the session room on time.' : 'If your session is online, the live joining link will also be shared on your email and WhatsApp before the session starts.'}</li>
+                <li>Keep a notebook ready — we include live practical walkthroughs and an interactive Q&amp;A segment.</li>
+                <li>Need help or have questions? Reach us at <a href="mailto:office@cbmacademy.in" style="color:#072B57; font-weight:600;">office@cbmacademy.in</a> or WhatsApp <strong>+91 92115 83150</strong>.</li>
+              </ul>
+            </td>
+          </tr>
+        </table>
+
+        <!-- Professional Thank-You Sign-Off -->
+        <p style="margin:0 0 10px; font-size:14px; color:#334155; line-height:1.65;">
+          Thank you once again for choosing <strong>CBM Academy</strong>. We look forward to welcoming you to <strong>${safeTitle}</strong> and supporting your growth journey!
+        </p>
+        <p style="margin:0; font-size:14px; color:#072B57; line-height:1.6;">
+          Warm regards,<br />
+          <strong>Team CBM Academy</strong><br />
+          <span style="font-size:12px; color:#64748B;">CBM Academy Digital Marketing Institute &bull; New Delhi</span>
+        </p>
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td style="background-color:#F8FAFC; padding:18px 24px; text-align:center; font-size:12px; color:#64748B; border-top:1px solid #E2E8F0;">
+        <p style="margin:0 0 4px; color:#072B57; font-weight:700;">CBM Academy Digital Marketing Institute</p>
+        <p style="margin:0 0 6px;">E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025 &bull; office@cbmacademy.in &bull; +91 92115 83150</p>
+        <p style="margin:0; font-size:11px; color:#94A3B8;">
+          You received this confirmation email because you registered on cbmacademy.in.
+        </p>
+      </td>
+    </tr>
+  </table>
 </body>
 </html>
   `.trim();
 
-  // 1. Try Resend API if API Key is configured
-  if (RESEND_API_KEY) {
+  const plainTextBody = [
+    `CBM ACADEMY — REGISTRATION CONFIRMED`,
+    ``,
+    `Dear ${details.recipientName},`,
+    ``,
+    isPaid
+      ? `Thank you for registering with CBM Academy! Your payment of ${amountFormatted} has been confirmed and your seat for "${details.webinarTitle}" is officially reserved.`
+      : `Thank you for registering with CBM Academy! Your seat for "${details.webinarTitle}" is officially confirmed.`,
+    ``,
+    `REGISTRATION & PROGRAM DETAILS`,
+    `- Student Name: ${details.recipientName}`,
+    `- Course / Webinar: ${details.webinarTitle}`,
+    ...(cleanHost ? [`- Instructor / Host: ${cleanHost}`] : []),
+    `- Date: ${sessionDate}`,
+    `- Timing: ${sessionTime}`,
+    `- Duration: ${sessionDuration}`,
+    `- Venue / Mode: ${venueDisplayText}`,
+    ...(safeMeetingUrl ? [`- Online Meeting Link: ${safeMeetingUrl}`] : []),
+    `- Payment Amount: ${isPaid ? `${amountFormatted} (Paid)` : 'FREE'}`,
+    ...(isPaid && details.paymentId ? [`- Payment ID: ${details.paymentId}`] : []),
+    `- Registration Reference ID: ${refCode}`,
+    ...(safeWhatsappGroupUrl ? [`- WhatsApp Community: ${safeWhatsappGroupUrl}`] : []),
+    `- Add to Google Calendar: ${safeGCalUrl}`,
+    ``,
+    `IMPORTANT INSTRUCTIONS & DETAILS`,
+    ...(details.webinarDescription ? [details.webinarDescription, ``] : []),
+    `1. Please join at least 10 minutes before the scheduled start time with a stable internet connection.`,
+    `2. Keep your Reference ID (${refCode})${isPaid && details.paymentId ? ` and Payment ID (${details.paymentId})` : ''} saved for future reference.`,
+    `3. For any assistance, contact office@cbmacademy.in or WhatsApp +91 92115 83150.`,
+    ``,
+    `Thank you for choosing CBM Academy. We look forward to seeing you at the session!`,
+    ``,
+    `Warm regards,`,
+    `Team CBM Academy`,
+    `E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025`,
+    `https://cbmacademy.in`,
+  ].join('\n');
+
+  const resendApiKey = getResendApiKey();
+  const resendFromEmail = getResendFromEmail();
+
+  // 1. Try Resend API if API Key is configured (delivers directly to the student's registered email)
+  if (resendApiKey) {
     try {
       console.log(`[Email] Attempting Resend API delivery to ${details.recipientEmail}...`);
       const resendRes = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${RESEND_API_KEY}`,
+          Authorization: `Bearer ${resendApiKey}`,
         },
         body: JSON.stringify({
-          from: RESEND_FROM_EMAIL,
+          from: resendFromEmail,
           to: [details.recipientEmail],
+          reply_to: 'office@cbmacademy.in',
           subject,
           html: htmlBody,
+          text: plainTextBody,
         }),
       });
 
@@ -430,7 +575,7 @@ export async function sendWebinarConfirmationEmail(
   // 2. Fallback to Web3Forms transactional relay
   try {
     const payload = {
-      access_key: WEB3FORMS_KEY,
+      access_key: getWeb3FormsKey(),
       subject,
       from_name: 'CBM Academy Webinars',
       to_email: details.recipientEmail,
@@ -440,8 +585,9 @@ export async function sendWebinarConfirmationEmail(
       webinar: details.webinarTitle,
       registration_type: details.registrationType,
       amount: amountFormatted,
+      payment_id: details.paymentId || 'N/A',
       reference: refCode,
-      message: `Hi ${details.recipientName}, your registration for "${details.webinarTitle}" on ${sessionDate} at ${sessionTime} IST has been confirmed. Reference: ${refCode}. Group link: ${details.whatsappGroupUrl || 'N/A'}. Meeting link: ${details.meetingUrl || 'Sent before session'}`,
+      message: plainTextBody,
     };
 
     const res = await fetch('https://api.web3forms.com/submit', {
@@ -508,16 +654,18 @@ export async function sendWebinarReminderEmail(
   console.log(`[Reminder Email] Sending ${reminderType} to ${details.recipientEmail} for "${details.webinarTitle}"`);
 
   // 1. Try Resend if configured
-  if (RESEND_API_KEY) {
+  const resendApiKey = getResendApiKey();
+  const resendFromEmail = getResendFromEmail();
+  if (resendApiKey) {
     try {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${RESEND_API_KEY}`,
+          Authorization: `Bearer ${resendApiKey}`,
         },
         body: JSON.stringify({
-          from: RESEND_FROM_EMAIL,
+          from: resendFromEmail,
           to: [details.recipientEmail],
           subject,
           html: `
@@ -556,7 +704,7 @@ export async function sendWebinarReminderEmail(
         Accept: 'application/json',
       },
       body: JSON.stringify({
-        access_key: WEB3FORMS_KEY,
+        access_key: getWeb3FormsKey(),
         subject,
         from_name: 'CBM Academy Webinars',
         to_email: details.recipientEmail,
@@ -622,16 +770,18 @@ export async function sendPostWebinarFollowupEmail(
     </div>
   `.trim();
 
-  if (RESEND_API_KEY) {
+  const resendApiKey = getResendApiKey();
+  const resendFromEmail = getResendFromEmail();
+  if (resendApiKey) {
     try {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${RESEND_API_KEY}`,
+          Authorization: `Bearer ${resendApiKey}`,
         },
         body: JSON.stringify({
-          from: RESEND_FROM_EMAIL,
+          from: resendFromEmail,
           to: [details.recipientEmail],
           subject,
           html: htmlBody,
@@ -654,7 +804,7 @@ export async function sendPostWebinarFollowupEmail(
         Accept: 'application/json',
       },
       body: JSON.stringify({
-        access_key: WEB3FORMS_KEY,
+        access_key: getWeb3FormsKey(),
         subject,
         from_name: 'CBM Academy Webinars',
         to_email: details.recipientEmail,
