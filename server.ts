@@ -1545,6 +1545,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
 
     const expectedAmountPaise = Math.round(authoritativeExpectedPrice * 100);
     let verifiedPaidPrice = authoritativeExpectedPrice;
+    let isCapturedForEmail = true;
 
     // Cryptographic Razorpay Signature Verification (Server-side HMAC-SHA256)
     if (hasRazorpayKeySecret()) {
@@ -1577,13 +1578,17 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
                 message: 'Payment verification failed. Order ID mismatch.',
               });
             }
-            if (rzpPayment.status && !['captured', 'authorized'].includes(String(rzpPayment.status).toLowerCase())) {
-              await markRegistrationPaymentFailed(registrationId || cleanOrderId);
-              return res.status(400).json({
-                success: false,
-                code: 'PAYMENT_NOT_CAPTURED',
-                message: `Payment status is "${rzpPayment.status}" and could not be confirmed.`,
-              });
+            if (rzpPayment.status) {
+              const rzpStatus = String(rzpPayment.status).toLowerCase();
+              isCapturedForEmail = rzpStatus === 'captured' && rzpPayment.captured !== false;
+              if (!['captured', 'authorized'].includes(rzpStatus)) {
+                await markRegistrationPaymentFailed(registrationId || cleanOrderId);
+                return res.status(400).json({
+                  success: false,
+                  code: 'PAYMENT_NOT_CAPTURED',
+                  message: `Payment status is "${rzpPayment.status}" and could not be confirmed.`,
+                });
+              }
             }
             const paidPaise = Number(rzpPayment.amount || 0);
             if (paidPaise > 0 && paidPaise !== expectedAmountPaise) {
@@ -1721,8 +1726,8 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       reg?.payment_reference || `CBM-WEB-2026-${Date.now().toString(36).slice(-5).toUpperCase()}`;
 
     const confirmationDetails: WebinarEmailDetails = {
-      recipientEmail: (email || reg?.email || '').trim(),
-      recipientName: (fullName || reg?.full_name || 'Attendee').trim(),
+      recipientEmail: (reg?.email || email || '').trim(),
+      recipientName: (reg?.full_name || fullName || 'Attendee').trim(),
       recipientPhone: contactPhone || reg?.whatsapp_number || reg?.phone || '',
       webinarId: reg?.webinar_id || resolvedWebinarId,
       webinarTitle: webinar?.title || reg?.webinar_title || webinarTitle || 'Paid Masterclass',
@@ -1734,7 +1739,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
     };
 
     const emailPromise =
-      confirmationDetails.recipientEmail && !reg?.confirmation_email_sent_at
+      isCapturedForEmail && confirmationDetails.recipientEmail && !reg?.confirmation_email_sent_at
         ? sendWebinarConfirmationEmail(confirmationDetails)
             .then(async (eRes) => {
               if (eRes.success && reg?.id) await markConfirmationEmailSent(reg.id);
@@ -1742,9 +1747,19 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
             })
             .catch((err) => {
               console.warn('[Server] Email dispatch error:', err);
-              return { success: false, message: 'Queued' };
+              return { success: false, status: 'failed' as const, message: 'Email dispatch failed' };
             })
-        : Promise.resolve({ success: Boolean(reg?.confirmation_email_sent_at), message: 'Already sent' });
+        : Promise.resolve({
+            success: Boolean(reg?.confirmation_email_sent_at),
+            status: reg?.confirmation_email_sent_at
+              ? ('duplicate_prevented' as const)
+              : ('skipped' as const),
+            message: reg?.confirmation_email_sent_at
+              ? 'Already sent'
+              : !isCapturedForEmail
+              ? 'Deferred until payment capture'
+              : 'Recipient email unavailable',
+          });
 
     const waPromise =
       whatsappConsent && !reg?.whatsapp_confirmation_sent_at
@@ -1778,7 +1793,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
                 whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
               },
             ]),
-          3500
+          8000
         )
       ),
     ]);

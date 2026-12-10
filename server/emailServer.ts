@@ -271,6 +271,11 @@ export async function sendWhatsAppNotification(
 
 const CONFIRMATION_EMAIL_SUBJECT = 'Registration Confirmed | CBM Academy';
 const sentConfirmationPaymentIds = new Set<string>();
+const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const EXPLORE_OR_SYLLABUS_HEADING_RE =
   /^(?:what\s+you(?:'|’)?ll\s+explore|what\s+you\s+will\s+explore|topics?\s+(?:you(?:'|’)?ll|you\s+will)\s+explore|course\s+syllabus(?:\s*(?:&|and)\s*modules?)?|syllabus|course\s+modules?|modules?(?:\s+covered)?|curriculum)\s*:?\s*$/i;
@@ -393,7 +398,15 @@ function parseStructuredCourseDescription(rawDescription?: string) {
 export async function sendWebinarConfirmationEmail(
   details: WebinarEmailDetails,
   options?: { forceResend?: boolean }
-): Promise<{ success: boolean; messageId?: string; message: string }> {
+): Promise<{
+  success: boolean;
+  messageId?: string;
+  status?: 'sent' | 'duplicate_prevented' | 'failed' | 'skipped';
+  attempts?: number;
+  httpStatus?: number | null;
+  retryable?: boolean;
+  message: string;
+}> {
   const cleanRecipientEmail = (details.recipientEmail || '').trim().toLowerCase();
   const cleanStudentName = (details.recipientName || '').trim();
   const cleanTitle = (details.webinarTitle || '').trim();
@@ -411,6 +424,7 @@ export async function sendWebinarConfirmationEmail(
     );
     return {
       success: true,
+      status: 'duplicate_prevented',
       messageId: cleanPaymentId,
       message: 'Confirmation email already sent for this payment',
     };
@@ -844,12 +858,19 @@ export async function sendWebinarConfirmationEmail(
     `CBM Academy Digital Marketing Institute, New Delhi`,
   ].join('\n');
 
-  if (!cleanRecipientEmail) {
-    console.error('[Email] Registration confirmation email skipped: missing recipient email.', {
+  if (!cleanRecipientEmail || !EMAIL_FORMAT_RE.test(cleanRecipientEmail)) {
+    console.error('[Email] Registration confirmation email skipped: missing or invalid recipient email.', {
       paymentId: cleanPaymentId || null,
       registrationReference: refCode,
     });
-    return { success: false, message: 'Recipient email address is missing' };
+    return {
+      success: false,
+      status: 'skipped',
+      retryable: false,
+      message: cleanRecipientEmail
+        ? 'Recipient email address format is invalid'
+        : 'Recipient email address is missing',
+    };
   }
 
   const resendApiKey = getResendApiKey();
@@ -867,80 +888,137 @@ export async function sendWebinarConfirmationEmail(
     );
     return {
       success: false,
+      status: 'skipped',
+      retryable: false,
       message: 'RESEND_API_KEY or RESEND_FROM_EMAIL is not configured',
     };
   }
 
-  try {
-    console.log(`[Email] Sending Resend confirmation email to ${cleanRecipientEmail}...`);
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${resendApiKey}`,
-    };
-    if (cleanPaymentId && !options?.forceResend) {
-      headers['Idempotency-Key'] = `cbm-reg-confirm-${cleanPaymentId}`;
-    }
-
-    const resendRes = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        from: resendFromEmail,
-        to: [cleanRecipientEmail],
-        reply_to: CBM_ACADEMY_EMAIL,
-        subject,
-        html: htmlBody,
-        text: plainTextBody,
-      }),
-    });
-
-    const rawText = await resendRes.text();
-    let resendData: Record<string, any> | null = null;
-    try {
-      resendData = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      resendData = null;
-    }
-
-    const messageId =
-      typeof resendData?.id === 'string' && resendData.id.trim() ? resendData.id.trim() : null;
-
-    if (resendRes.ok && messageId) {
-      if (cleanPaymentId) {
-        sentConfirmationPaymentIds.add(cleanPaymentId);
-      }
-      console.log(
-        `[Email] Resend delivery successful for ${cleanRecipientEmail} (ID: ${messageId})`
-      );
-      return { success: true, messageId, message: 'Delivered via Resend' };
-    }
-
-    console.error('[Email] Resend registration confirmation delivery failed:', {
-      status: resendRes.status,
-      statusText: resendRes.statusText,
-      response: resendData || rawText || null,
-      recipientEmail: cleanRecipientEmail,
-      paymentId: cleanPaymentId || null,
-      registrationReference: refCode,
-    });
-    return {
-      success: false,
-      message:
-        (typeof resendData?.message === 'string' && resendData.message) ||
-        `Resend returned HTTP ${resendRes.status}`,
-    };
-  } catch (resendErr: any) {
-    console.error('[Email] Resend registration confirmation request error:', {
-      message: resendErr?.message || String(resendErr),
-      recipientEmail: cleanRecipientEmail,
-      paymentId: cleanPaymentId || null,
-      registrationReference: refCode,
-    });
-    return {
-      success: false,
-      message: resendErr?.message || 'Resend request failed',
-    };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${resendApiKey}`,
+  };
+  if (cleanPaymentId && !options?.forceResend) {
+    headers['Idempotency-Key'] = `cbm-reg-confirm-${cleanPaymentId}`;
   }
+
+  const maxAttempts = 3;
+  const retryDelaysMs = [400, 900];
+  let lastHttpStatus: number | null = null;
+  let lastErrorMessage = 'Resend request failed';
+  let lastRetryable = false;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      console.log(
+        `[Email] Sending Resend confirmation email to ${cleanRecipientEmail} (attempt ${attempt}/${maxAttempts})...`
+      );
+      const resendRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        signal: AbortSignal.timeout(10000),
+        headers,
+        body: JSON.stringify({
+          from: resendFromEmail,
+          to: [cleanRecipientEmail],
+          reply_to: CBM_ACADEMY_EMAIL,
+          subject,
+          html: htmlBody,
+          text: plainTextBody,
+        }),
+      });
+
+      lastHttpStatus = resendRes.status;
+      const rawText = await resendRes.text();
+      let resendData: Record<string, any> | null = null;
+      try {
+        resendData = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        resendData = null;
+      }
+
+      const messageId =
+        typeof resendData?.id === 'string' && resendData.id.trim() ? resendData.id.trim() : null;
+
+      if (resendRes.ok && messageId) {
+        if (cleanPaymentId) {
+          sentConfirmationPaymentIds.add(cleanPaymentId);
+        }
+        console.log(
+          `[Email] Resend delivery accepted for ${cleanRecipientEmail} (ID: ${messageId}, attempts: ${attempt})`
+        );
+        return {
+          success: true,
+          status: 'sent',
+          messageId,
+          attempts: attempt,
+          httpStatus: resendRes.status,
+          retryable: false,
+          message: 'Accepted by Resend',
+        };
+      }
+
+      lastRetryable = resendRes.status === 429 || resendRes.status >= 500;
+      lastErrorMessage =
+        (typeof resendData?.message === 'string' && resendData.message) ||
+        `Resend returned HTTP ${resendRes.status}`;
+
+      console.error('[Email] Resend registration confirmation delivery failed:', {
+        attempt,
+        maxAttempts,
+        retryable: lastRetryable,
+        status: resendRes.status,
+        statusText: resendRes.statusText,
+        response: resendData || rawText || null,
+        recipientEmail: cleanRecipientEmail,
+        paymentId: cleanPaymentId || null,
+        registrationReference: refCode,
+      });
+
+      if (!lastRetryable || attempt >= maxAttempts) {
+        return {
+          success: false,
+          status: 'failed',
+          attempts: attempt,
+          httpStatus: lastHttpStatus,
+          retryable: lastRetryable,
+          message: lastErrorMessage,
+        };
+      }
+      await sleepMs(retryDelaysMs[attempt - 1] ?? 900);
+    } catch (resendErr: any) {
+      lastHttpStatus = null;
+      lastRetryable = true;
+      lastErrorMessage = resendErr?.message || 'Resend request failed';
+      console.error('[Email] Resend registration confirmation request error:', {
+        attempt,
+        maxAttempts,
+        message: lastErrorMessage,
+        recipientEmail: cleanRecipientEmail,
+        paymentId: cleanPaymentId || null,
+        registrationReference: refCode,
+      });
+      if (attempt >= maxAttempts) {
+        return {
+          success: false,
+          status: 'failed',
+          attempts: attempt,
+          httpStatus: null,
+          retryable: true,
+          message: lastErrorMessage,
+        };
+      }
+      await sleepMs(retryDelaysMs[attempt - 1] ?? 900);
+    }
+  }
+
+  return {
+    success: false,
+    status: 'failed',
+    attempts: maxAttempts,
+    httpStatus: lastHttpStatus,
+    retryable: lastRetryable,
+    message: lastErrorMessage,
+  };
 }
 
 /**

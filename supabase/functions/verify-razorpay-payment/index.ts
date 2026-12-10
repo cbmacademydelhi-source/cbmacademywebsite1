@@ -68,6 +68,127 @@ const CBM_ACADEMY_EMAIL = 'office@cbmacademy.in';
 const CBM_ACADEMY_ADDRESS =
   'E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025';
 const sentConfirmationPaymentIds = new Set<string>();
+const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+interface ResendDispatchResult {
+  ok: boolean;
+  messageId: string | null;
+  httpStatus: number | null;
+  attempts: number;
+  retryable: boolean;
+  errorMessage: string | null;
+  responseBody: Record<string, any> | string | null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendResendEmailWithRetry(params: {
+  apiKey: string;
+  from: string;
+  to: string;
+  replyTo: string;
+  subject: string;
+  html: string;
+  text: string;
+  idempotencyKey: string;
+  maxAttempts?: number;
+}): Promise<ResendDispatchResult> {
+  const maxAttempts = params.maxAttempts ?? 3;
+  const retryDelaysMs = [400, 900];
+  let lastResult: ResendDispatchResult = {
+    ok: false,
+    messageId: null,
+    httpStatus: null,
+    attempts: 0,
+    retryable: false,
+    errorMessage: 'Email dispatch did not execute.',
+    responseBody: null,
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const emailRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.apiKey}`,
+          'Idempotency-Key': params.idempotencyKey,
+        },
+        body: JSON.stringify({
+          from: params.from,
+          to: [params.to],
+          reply_to: params.replyTo,
+          subject: params.subject,
+          html: params.html,
+          text: params.text,
+        }),
+      });
+
+      const resendRaw = await emailRes.text();
+      let resendJson: Record<string, any> | null = null;
+      try {
+        resendJson = resendRaw ? JSON.parse(resendRaw) : null;
+      } catch {
+        resendJson = null;
+      }
+
+      const resendMessageId =
+        typeof resendJson?.id === 'string' && resendJson.id.trim() ? resendJson.id.trim() : null;
+
+      if (emailRes.ok && resendMessageId) {
+        return {
+          ok: true,
+          messageId: resendMessageId,
+          httpStatus: emailRes.status,
+          attempts: attempt,
+          retryable: false,
+          errorMessage: null,
+          responseBody: resendJson,
+        };
+      }
+
+      const retryable = emailRes.status === 429 || emailRes.status >= 500;
+      const errMsg =
+        (typeof resendJson?.message === 'string' && resendJson.message.trim()) ||
+        (typeof resendJson?.error === 'string' && resendJson.error.trim()) ||
+        `Resend returned HTTP ${emailRes.status}${emailRes.statusText ? ` ${emailRes.statusText}` : ''}`;
+
+      lastResult = {
+        ok: false,
+        messageId: null,
+        httpStatus: emailRes.status,
+        attempts: attempt,
+        retryable,
+        errorMessage: errMsg,
+        responseBody: resendJson || resendRaw || null,
+      };
+
+      if (!retryable || attempt >= maxAttempts) {
+        return lastResult;
+      }
+      await sleepMs(retryDelaysMs[attempt - 1] ?? 900);
+    } catch (err: any) {
+      lastResult = {
+        ok: false,
+        messageId: null,
+        httpStatus: null,
+        attempts: attempt,
+        retryable: true,
+        errorMessage: err?.message || String(err),
+        responseBody: null,
+      };
+      if (attempt >= maxAttempts) {
+        return lastResult;
+      }
+      await sleepMs(retryDelaysMs[attempt - 1] ?? 900);
+    }
+  }
+
+  return lastResult;
+}
 
 function cleanText(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -845,6 +966,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     // 3. Optional server-side Razorpay Payment API cross-check when RAZORPAY_KEY_ID is configured
     let paidAmountPaise: number | undefined = expectedAmountPaiseInput;
+    let gatewayPaymentStatus = '';
+    let gatewayPaymentCaptured: boolean | null = null;
     if (keyId) {
       try {
         const authHeader = `Basic ${btoa(`${keyId}:${keySecret}`)}`;
@@ -882,6 +1005,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
         }
 
         const paymentStatus = String(paymentRecord?.status || '').toLowerCase();
+        gatewayPaymentStatus = paymentStatus;
+        gatewayPaymentCaptured =
+          typeof paymentRecord?.captured === 'boolean' ? paymentRecord.captured : null;
         if (paymentStatus && paymentStatus !== 'captured' && paymentStatus !== 'authorized') {
           return jsonResponse(
             {
@@ -911,8 +1037,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
     let referenceCode = `CBM-WEB-2026-${orderId.slice(-6).toUpperCase()}`;
     let matchedRegRow: Record<string, any> | null = null;
     let matchedSubmissionId: string | null = null;
+    let matchedSubmissionEmail = '';
+    let matchedSubmissionName = '';
+    let matchedSubmissionCourse = '';
     let updatedSubmissionFormData: Record<string, any> | null = null;
     let confirmationEmailAlreadySent = false;
+    let existingConfirmationEmailId: string | null = null;
 
     const sbHeaders: Record<string, string> | null =
       supabaseUrl && serviceRoleKey
@@ -1039,6 +1169,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
           if (existingSubmission?.id) {
             matchedSubmissionId = String(existingSubmission.id);
+            matchedSubmissionEmail = cleanText(existingSubmission.email).toLowerCase();
+            matchedSubmissionName = cleanText(existingSubmission.name);
+            matchedSubmissionCourse = cleanText(existingSubmission.course);
             const prevFormData =
               existingSubmission.form_data && typeof existingSubmission.form_data === 'object'
                 ? existingSubmission.form_data
@@ -1047,9 +1180,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
             if (cleanText(prevFormData.payment_reference || prevFormData.reference)) {
               referenceCode = cleanText(prevFormData.payment_reference || prevFormData.reference);
             }
+            if (cleanText(prevFormData.confirmation_email_id)) {
+              existingConfirmationEmailId = cleanText(prevFormData.confirmation_email_id);
+            }
             if (
               cleanText(prevFormData.confirmation_email_sent_at) ||
-              cleanText(prevFormData.confirmation_email_payment_id) === paymentId
+              (cleanText(prevFormData.confirmation_email_payment_id) === paymentId &&
+                cleanText(prevFormData.confirmation_email_status) !== 'failed')
             ) {
               confirmationEmailAlreadySent = true;
             }
@@ -1154,29 +1291,55 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const dynamicWebinar = resolveDynamicWebinarEmailFields(
       webinarDetails,
       cleanText(matchedRegRow?.webinar_title) ||
+        matchedSubmissionCourse ||
         cleanText(updatedSubmissionFormData?.webinar_title || updatedSubmissionFormData?.webinarTitle)
     );
 
-    // 5. Additional CBM Academy Registration Confirmation Email via Resend
+    // 5. Reliable CBM Academy Registration Confirmation Email via Resend
+    //    - Triggered only when Razorpay payment is verified and captured
+    //    - Uses the exact email from the student's database registration record first (fallback to verified request payload only if DB record lacks one)
+    //    - Retries transient 429/5xx/network errors safely with Resend Idempotency-Key
+    //    - Logs and persists failures without marking as sent so retries remain safe
     let emailConfirmationSent = false;
-    let emailConfirmationId: string | null = null;
+    let emailConfirmationId: string | null = existingConfirmationEmailId;
     let emailConfirmationDuplicatePrevented = false;
+    let emailConfirmationAttempts = 0;
+    let emailConfirmationError: string | null = null;
+    let emailDeliveryStatus:
+      | 'sent'
+      | 'duplicate_prevented'
+      | 'failed'
+      | 'skipped_not_captured'
+      | 'skipped_missing_email'
+      | 'skipped_invalid_email'
+      | 'skipped_missing_config' = 'failed';
 
-    const recipientEmail =
-      cleanText(body?.email).toLowerCase() ||
-      cleanText(matchedRegRow?.email).toLowerCase() ||
-      cleanText(updatedSubmissionFormData?.email).toLowerCase();
+    const rawRecipientEmail = (
+      cleanText(matchedRegRow?.email) ||
+      matchedSubmissionEmail ||
+      cleanText(updatedSubmissionFormData?.email) ||
+      cleanText(body?.email)
+    ).toLowerCase();
+    const hasValidRecipientEmail = Boolean(
+      rawRecipientEmail && EMAIL_FORMAT_RE.test(rawRecipientEmail)
+    );
+    const recipientEmail = hasValidRecipientEmail ? rawRecipientEmail : '';
+
     const recipientName =
-      cleanText(body?.fullName) ||
       cleanText(matchedRegRow?.full_name) ||
+      matchedSubmissionName ||
       cleanText(
         updatedSubmissionFormData?.full_name ||
           updatedSubmissionFormData?.fullName ||
           updatedSubmissionFormData?.name
-      );
+      ) ||
+      cleanText(body?.fullName);
 
     const resendApiKey = cleanText(Deno.env.get('RESEND_API_KEY'));
     const resendFromEmail = cleanText(Deno.env.get('RESEND_FROM_EMAIL'));
+    const isPaymentCapturedForEmail =
+      !gatewayPaymentStatus ||
+      (gatewayPaymentStatus === 'captured' && gatewayPaymentCaptured !== false);
 
     const whatsappConfirmationUrl = buildCbmWhatsAppConfirmationUrl({
       studentName: recipientName,
@@ -1191,16 +1354,45 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (sentConfirmationPaymentIds.has(paymentId) || confirmationEmailAlreadySent) {
       emailConfirmationSent = true;
       emailConfirmationDuplicatePrevented = true;
+      emailDeliveryStatus = 'duplicate_prevented';
       console.log(
         '[verify-razorpay-payment] Skipping duplicate confirmation email for already-notified payment:',
         { paymentId, recipientEmail: recipientEmail || null }
       );
-    } else if (!recipientEmail) {
+    } else if (!isPaymentCapturedForEmail) {
+      emailConfirmationSent = false;
+      emailDeliveryStatus = 'skipped_not_captured';
+      emailConfirmationError = `Payment status is "${gatewayPaymentStatus}" (not yet captured).`;
+      console.warn(
+        '[verify-razorpay-payment] Confirmation email deferred: Razorpay payment is not captured yet.',
+        {
+          paymentId,
+          orderId,
+          gatewayPaymentStatus,
+          gatewayPaymentCaptured,
+        }
+      );
+    } else if (!rawRecipientEmail) {
+      emailConfirmationSent = false;
+      emailDeliveryStatus = 'skipped_missing_email';
+      emailConfirmationError = 'Student email address is unavailable.';
       console.warn(
         '[verify-razorpay-payment] Confirmation email skipped: student email address is unavailable.',
         { paymentId, registrationId: registrationId || null }
       );
+    } else if (!hasValidRecipientEmail) {
+      emailConfirmationSent = false;
+      emailDeliveryStatus = 'skipped_invalid_email';
+      emailConfirmationError = 'Student email address format is invalid.';
+      console.error(
+        '[verify-razorpay-payment] Confirmation email skipped: invalid student email format.',
+        { paymentId, registrationId: registrationId || null }
+      );
     } else if (!resendApiKey || !resendFromEmail) {
+      emailConfirmationSent = false;
+      emailDeliveryStatus = 'skipped_missing_config';
+      emailConfirmationError =
+        'RESEND_API_KEY or RESEND_FROM_EMAIL is not configured in Supabase Edge Function Secrets.';
       console.error(
         '[verify-razorpay-payment] Confirmation email failed: RESEND_API_KEY or RESEND_FROM_EMAIL is not configured in Supabase Edge Function Secrets.',
         {
@@ -1211,128 +1403,146 @@ Deno.serve(async (req: Request): Promise<Response> => {
         }
       );
     } else {
-      try {
-        const emailPayload = buildRegistrationConfirmationEmail({
-          studentName: recipientName,
-          webinar: dynamicWebinar,
-          amountPaidInINR: paidAmountInINR,
-          paymentId,
-          registrationReference: finalReference,
-          whatsappConfirmationUrl,
-        });
+      const emailPayload = buildRegistrationConfirmationEmail({
+        studentName: recipientName,
+        webinar: dynamicWebinar,
+        amountPaidInINR: paidAmountInINR,
+        paymentId,
+        registrationReference: finalReference,
+        whatsappConfirmationUrl,
+      });
 
-        const idempotencyKey = `cbm-reg-confirm-${paymentId}`;
-        const emailRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${resendApiKey}`,
-            'Idempotency-Key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            from: resendFromEmail,
-            to: [recipientEmail],
-            reply_to: CBM_ACADEMY_EMAIL,
-            subject: emailPayload.subject,
-            html: emailPayload.html,
-            text: emailPayload.text,
-          }),
-        });
+      const idempotencyKey = `cbm-reg-confirm-${paymentId}`;
+      const dispatch = await sendResendEmailWithRetry({
+        apiKey: resendApiKey,
+        from: resendFromEmail,
+        to: recipientEmail,
+        replyTo: CBM_ACADEMY_EMAIL,
+        subject: emailPayload.subject,
+        html: emailPayload.html,
+        text: emailPayload.text,
+        idempotencyKey,
+        maxAttempts: 3,
+      });
 
-        const resendRaw = await emailRes.text();
-        let resendJson: Record<string, any> | null = null;
-        try {
-          resendJson = resendRaw ? JSON.parse(resendRaw) : null;
-        } catch {
-          resendJson = null;
-        }
+      emailConfirmationAttempts = dispatch.attempts;
+      const attemptTimestampIso = new Date().toISOString();
 
-        const resendMessageId =
-          typeof resendJson?.id === 'string' && resendJson.id.trim() ? resendJson.id.trim() : null;
+      if (dispatch.ok && dispatch.messageId) {
+        emailConfirmationSent = true;
+        emailConfirmationId = dispatch.messageId;
+        emailDeliveryStatus = 'sent';
+        sentConfirmationPaymentIds.add(paymentId);
 
-        if (emailRes.ok && resendMessageId) {
-          emailConfirmationSent = true;
-          emailConfirmationId = resendMessageId;
-          sentConfirmationPaymentIds.add(paymentId);
-
-          const emailSentAtIso = new Date().toISOString();
-          console.log(
-            '[verify-razorpay-payment] Registration confirmation email delivered via Resend:',
-            {
-              resendMessageId,
-              recipientEmail,
-              paymentId,
-              registrationReference: finalReference,
-              idempotencyKey,
-            }
-          );
-
-          // Persist confirmation_email_sent_at ONLY after Resend confirms acceptance
-          if (supabaseUrl && sbHeaders) {
-            if (matchedRegRow?.id) {
-              try {
-                await fetch(
-                  `${supabaseUrl}/rest/v1/webinar_registrations?id=eq.${encodeURIComponent(String(matchedRegRow.id))}&confirmation_email_sent_at=is.null`,
-                  {
-                    method: 'PATCH',
-                    headers: sbHeaders,
-                    body: JSON.stringify({
-                      confirmation_email_sent_at: emailSentAtIso,
-                    }),
-                  }
-                );
-              } catch (markErr: any) {
-                console.warn(
-                  '[verify-razorpay-payment] Could not persist confirmation_email_sent_at on webinar_registrations:',
-                  markErr?.message
-                );
-              }
-            }
-
-            if (matchedSubmissionId && updatedSubmissionFormData) {
-              try {
-                await fetch(
-                  `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(matchedSubmissionId)}`,
-                  {
-                    method: 'PATCH',
-                    headers: sbHeaders,
-                    body: JSON.stringify({
-                      form_data: {
-                        ...updatedSubmissionFormData,
-                        confirmation_email_sent_at: emailSentAtIso,
-                        confirmation_email_payment_id: paymentId,
-                        confirmation_email_id: resendMessageId,
-                      },
-                    }),
-                  }
-                );
-              } catch (markSubErr: any) {
-                console.warn(
-                  '[verify-razorpay-payment] Could not persist confirmation_email_sent_at on website_submissions:',
-                  markSubErr?.message
-                );
-              }
-            }
-          }
-        } else {
-          emailConfirmationSent = false;
-          console.error('[verify-razorpay-payment] Resend email delivery failed:', {
-            status: emailRes.status,
-            statusText: emailRes.statusText,
-            response: resendJson || resendRaw || null,
+        console.log(
+          '[verify-razorpay-payment] Registration confirmation email accepted by Resend:',
+          {
+            resendMessageId: dispatch.messageId,
+            httpStatus: dispatch.httpStatus,
+            attempts: dispatch.attempts,
             recipientEmail,
             paymentId,
-            registrationId: registrationId || null,
-          });
+            registrationReference: finalReference,
+            idempotencyKey,
+          }
+        );
+
+        // Persist confirmation_email_sent_at ONLY after Resend confirms acceptance
+        if (supabaseUrl && sbHeaders) {
+          if (matchedRegRow?.id) {
+            try {
+              await fetch(
+                `${supabaseUrl}/rest/v1/webinar_registrations?id=eq.${encodeURIComponent(String(matchedRegRow.id))}&confirmation_email_sent_at=is.null`,
+                {
+                  method: 'PATCH',
+                  headers: sbHeaders,
+                  body: JSON.stringify({
+                    confirmation_email_sent_at: attemptTimestampIso,
+                  }),
+                }
+              );
+            } catch (markErr: any) {
+              console.warn(
+                '[verify-razorpay-payment] Could not persist confirmation_email_sent_at on webinar_registrations:',
+                markErr?.message
+              );
+            }
+          }
+
+          if (matchedSubmissionId && updatedSubmissionFormData) {
+            try {
+              await fetch(
+                `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(matchedSubmissionId)}`,
+                {
+                  method: 'PATCH',
+                  headers: sbHeaders,
+                  body: JSON.stringify({
+                    form_data: {
+                      ...updatedSubmissionFormData,
+                      confirmation_email_sent_at: attemptTimestampIso,
+                      confirmation_email_payment_id: paymentId,
+                      confirmation_email_id: dispatch.messageId,
+                      confirmation_email_status: 'sent',
+                      confirmation_email_attempts:
+                        (Number(updatedSubmissionFormData.confirmation_email_attempts) || 0) +
+                        dispatch.attempts,
+                      confirmation_email_last_attempt_at: attemptTimestampIso,
+                      confirmation_email_last_error: null,
+                    },
+                  }),
+                }
+              );
+            } catch (markSubErr: any) {
+              console.warn(
+                '[verify-razorpay-payment] Could not persist confirmation_email_sent_at on website_submissions:',
+                markSubErr?.message
+              );
+            }
+          }
         }
-      } catch (emailErr: any) {
+      } else {
         emailConfirmationSent = false;
-        console.error('[verify-razorpay-payment] Resend email request error:', {
-          message: emailErr?.message || String(emailErr),
+        emailDeliveryStatus = 'failed';
+        emailConfirmationError = dispatch.errorMessage || 'Resend email delivery failed.';
+        console.error('[verify-razorpay-payment] Resend email delivery failed:', {
+          httpStatus: dispatch.httpStatus,
+          attempts: dispatch.attempts,
+          retryable: dispatch.retryable,
+          error: dispatch.errorMessage,
+          response: dispatch.responseBody,
           recipientEmail,
           paymentId,
           registrationId: registrationId || null,
         });
+
+        // Record failure metadata in existing JSONB WITHOUT setting confirmation_email_sent_at so safe retries are allowed
+        if (supabaseUrl && sbHeaders && matchedSubmissionId && updatedSubmissionFormData) {
+          try {
+            await fetch(
+              `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(matchedSubmissionId)}`,
+              {
+                method: 'PATCH',
+                headers: sbHeaders,
+                body: JSON.stringify({
+                  form_data: {
+                    ...updatedSubmissionFormData,
+                    confirmation_email_status: 'failed',
+                    confirmation_email_attempts:
+                      (Number(updatedSubmissionFormData.confirmation_email_attempts) || 0) +
+                      dispatch.attempts,
+                    confirmation_email_last_attempt_at: attemptTimestampIso,
+                    confirmation_email_last_error: emailConfirmationError,
+                  },
+                }),
+              }
+            );
+          } catch (failLogErr: any) {
+            console.warn(
+              '[verify-razorpay-payment] Could not persist email failure log on website_submissions:',
+              failLogErr?.message
+            );
+          }
+        }
       }
     }
 
@@ -1357,10 +1567,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
       whatsappConfirmationUrl,
       whatsappSupportNumber: CBM_WHATSAPP_DISPLAY,
       emailConfirmationSent,
+      emailDeliveryStatus,
       ...(emailConfirmationId ? { emailConfirmationId } : {}),
+      ...(emailConfirmationAttempts > 0 ? { emailConfirmationAttempts } : {}),
       ...(emailConfirmationDuplicatePrevented
         ? { emailConfirmationDuplicatePrevented: true }
         : {}),
+      ...(emailConfirmationError ? { emailConfirmationError } : {}),
     });
   } catch (err: any) {
     console.error('[verify-razorpay-payment] Error:', err?.message || err);
