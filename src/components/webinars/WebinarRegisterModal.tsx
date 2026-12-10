@@ -168,6 +168,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
     return Object.keys(newErrors).length === 0;
   };
 
+  const CBM_WHATSAPP_NUMBER = '919211583150';
+
   const buildFallbackWhatsAppUrl = (details: {
     name: string;
     reference?: string;
@@ -181,7 +183,7 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
       `Schedule: ${webinarDate} at ${webinarTime}`,
       'Please send me the joining link and session reminders on WhatsApp.',
     ].filter(Boolean);
-    return `https://wa.me/918592882221?text=${encodeURIComponent(lines.join('\n'))}`;
+    return `https://wa.me/${CBM_WHATSAPP_NUMBER}?text=${encodeURIComponent(lines.join('\n'))}`;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -389,8 +391,8 @@ if (verifyError) {
 
               if (verifyData?.success && verifyData?.verified) {
                 const confirmedPaidAmount =
-                  typeof verifyData.amount === 'number' && verifyData.amount > 0
-                    ? verifyData.amount
+                  typeof verifyData.amountInINR === 'number' && verifyData.amountInINR > 0
+                    ? verifyData.amountInINR
                     : priceValue;
                 const refCode = verifyData.reference || verifyData.registrationId;
                 const confirmedPaymentId =

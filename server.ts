@@ -513,6 +513,101 @@ function formatWebinarSchedule(
   };
 }
 
+function extractDbWebinarEmailFields(webinar?: ServerWebinarRecord | null) {
+  const w = (webinar || {}) as Record<string, any>;
+  const normalizeList = (val: unknown): string[] | undefined => {
+    if (Array.isArray(val)) {
+      const items = val
+        .map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (item && typeof item === 'object') {
+            const obj = item as Record<string, any>;
+            const title = String(obj.title || obj.name || obj.module || '').trim();
+            const desc = String(obj.description || obj.summary || obj.topics || '').trim();
+            if (title && desc) return `${title} — ${desc}`;
+            return title || desc;
+          }
+          return '';
+        })
+        .filter(Boolean);
+      return items.length > 0 ? items : undefined;
+    }
+    if (typeof val === 'string' && val.trim()) {
+      const items = val
+        .split(/\r?\n|;|•/)
+        .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+        .filter(Boolean);
+      return items.length > 0 ? items : undefined;
+    }
+    return undefined;
+  };
+
+  const durationMinutes =
+    typeof w.duration_minutes === 'number' &&
+    Number.isFinite(w.duration_minutes) &&
+    w.duration_minutes > 0
+      ? w.duration_minutes
+      : undefined;
+
+  return {
+    webinarDescription: typeof w.description === 'string' ? w.description : '',
+    host: typeof w.host === 'string' && w.host.trim() ? w.host.trim() : undefined,
+    venue:
+      (typeof w.venue === 'string' && w.venue.trim() ? w.venue.trim() : undefined) ||
+      (typeof w.location === 'string' && w.location.trim() ? w.location.trim() : undefined),
+    classroomAddress:
+      (typeof w.classroom_address === 'string' && w.classroom_address.trim()
+        ? w.classroom_address.trim()
+        : undefined) ||
+      (typeof w.venue_address === 'string' && w.venue_address.trim()
+        ? w.venue_address.trim()
+        : undefined) ||
+      (typeof w.address === 'string' && w.address.trim() ? w.address.trim() : undefined),
+    weeklySchedule:
+      (typeof w.weekly_schedule === 'string' && w.weekly_schedule.trim()
+        ? w.weekly_schedule.trim()
+        : undefined) ||
+      (typeof w.class_schedule === 'string' && w.class_schedule.trim()
+        ? w.class_schedule.trim()
+        : undefined) ||
+      (typeof w.batch_schedule === 'string' && w.batch_schedule.trim()
+        ? w.batch_schedule.trim()
+        : undefined) ||
+      (typeof w.schedule === 'string' && w.schedule.trim() ? w.schedule.trim() : undefined),
+    syllabusModules:
+      normalizeList(w.syllabus) ||
+      normalizeList(w.modules) ||
+      normalizeList(w.course_modules) ||
+      normalizeList(w.curriculum) ||
+      normalizeList(w.what_you_will_explore),
+    learningOutcomes:
+      normalizeList(w.what_you_will_learn) || normalizeList(w.key_takeaways),
+    instructions:
+      (typeof w.joining_instructions === 'string' && w.joining_instructions.trim()
+        ? w.joining_instructions.trim()
+        : undefined) ||
+      (typeof w.student_instructions === 'string' && w.student_instructions.trim()
+        ? w.student_instructions.trim()
+        : undefined) ||
+      (typeof w.instructions === 'string' && w.instructions.trim()
+        ? w.instructions.trim()
+        : undefined),
+    date: (w.display_date || w.date || '').toString().trim() || undefined,
+    time: (w.display_time || w.time || '').toString().trim() || undefined,
+    duration: typeof w.duration === 'string' && w.duration.trim() ? w.duration.trim() : undefined,
+    durationMinutes,
+    startDatetime: w.start_datetime || null,
+    meetingUrl:
+      typeof w.meeting_url === 'string' && w.meeting_url.trim()
+        ? w.meeting_url.trim()
+        : undefined,
+    whatsappGroupUrl:
+      typeof w.whatsapp_group_url === 'string' && w.whatsapp_group_url.trim()
+        ? w.whatsapp_group_url.trim()
+        : undefined,
+  };
+}
+
 function getSupabaseEdgeBaseUrl(): string {
   return (
     process.env.SUPABASE_URL ||
@@ -1631,19 +1726,11 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
       recipientPhone: contactPhone || reg?.whatsapp_number || reg?.phone || '',
       webinarId: reg?.webinar_id || resolvedWebinarId,
       webinarTitle: webinar?.title || reg?.webinar_title || webinarTitle || 'Paid Masterclass',
-      webinarDescription: webinar?.description || '',
-      host: (webinar as any)?.host || undefined,
-      venue: (webinar as any)?.venue || (webinar as any)?.location || undefined,
-      date: schedule.date,
-      time: schedule.time,
-      duration: schedule.duration,
-      startDatetime: schedule.startDatetime,
+      ...extractDbWebinarEmailFields(webinar),
       registrationType: 'paid',
       amount: webinarPrice,
       paymentId: cleanPaymentId,
       registrationReference: referenceCode,
-      meetingUrl: webinar?.meeting_url || undefined,
-      whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
     };
 
     const emailPromise =
@@ -1685,7 +1772,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
         setTimeout(
           () =>
             resolve([
-              { success: true },
+              { success: false },
               {
                 dispatched: false,
                 whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
@@ -1722,6 +1809,7 @@ app.post('/api/webinars/verify-payment', async (req, res) => {
         schedule.startDatetime
       ),
       whatsappConfirmationUrl: waResult.whatsappUrl,
+      whatsappSupportNumber: '+91 92115 83150',
       emailConfirmationSent: Boolean(emailResult?.success),
       whatsappConfirmationDispatched: Boolean(waResult?.dispatched),
       remindersScheduled: emailConsent ? ['24h_before', '1h_before', '15m_before'] : [],
@@ -1847,27 +1935,18 @@ app.post('/api/webinars/webhook', async (req, res) => {
 
       const confirmedReg = approval.registration || existingReg;
       if (approval.success && confirmedReg && confirmedReg.email && !confirmedReg.confirmation_email_sent_at) {
-        const schedule = formatWebinarSchedule(webinar);
         const emailDetails: WebinarEmailDetails = {
           recipientEmail: confirmedReg.email,
           recipientName: confirmedReg.full_name,
           recipientPhone: confirmedReg.whatsapp_number || confirmedReg.phone || '',
           webinarId: confirmedReg.webinar_id,
           webinarTitle: webinar?.title || confirmedReg.webinar_title || 'Paid Masterclass',
-          webinarDescription: webinar?.description || '',
-          host: (webinar as any)?.host || undefined,
-          venue: (webinar as any)?.venue || (webinar as any)?.location || undefined,
-          date: schedule.date,
-          time: schedule.time,
-          duration: schedule.duration,
-          startDatetime: schedule.startDatetime,
+          ...extractDbWebinarEmailFields(webinar),
           registrationType: 'paid',
           amount: paidAmount || confirmedReg.amount,
           paymentId,
           registrationReference:
             confirmedReg.payment_reference || `CBM-WEB-${Date.now().toString(36).toUpperCase()}`,
-          meetingUrl: webinar?.meeting_url || undefined,
-          whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
         };
 
         sendWebinarConfirmationEmail(emailDetails)
@@ -2577,35 +2656,30 @@ app.post('/api/webinars/resend-email', requireAdminAuth, async (req, res) => {
     }
 
     const webinar = await getWebinarById(reg.webinar_id);
-    const schedule = formatWebinarSchedule(webinar);
     const emailDetails: WebinarEmailDetails = {
       recipientEmail: reg.email,
       recipientName: reg.full_name,
       recipientPhone: reg.whatsapp_number || reg.phone || '',
       webinarId: reg.webinar_id,
       webinarTitle: reg.webinar_title || webinar?.title || 'CBM Academy Masterclass',
-      webinarDescription: webinar?.description || '',
-      date: schedule.date,
-      time: schedule.time,
-      duration: schedule.duration,
-      startDatetime: schedule.startDatetime,
+      ...extractDbWebinarEmailFields(webinar),
       registrationType: reg.registration_type,
       amount: reg.amount,
       paymentId: reg.razorpay_payment_id || undefined,
       registrationReference: reg.payment_reference || `CBM-WEB-${Date.now().toString(36).toUpperCase()}`,
-      meetingUrl: webinar?.meeting_url || undefined,
-      whatsappGroupUrl: webinar?.whatsapp_group_url || undefined,
     };
 
-    const emailRes = await sendWebinarConfirmationEmail(emailDetails);
+    const emailRes = await sendWebinarConfirmationEmail(emailDetails, { forceResend: true });
 
     if (emailRes.success && reg.id) {
       await markConfirmationEmailSent(reg.id);
     }
 
-    return res.status(200).json({
-      success: true,
-      message: 'Confirmation email re-dispatched.',
+    return res.status(emailRes.success ? 200 : 502).json({
+      success: emailRes.success,
+      message: emailRes.success
+        ? 'Confirmation email re-dispatched.'
+        : emailRes.message || 'Failed to resend confirmation email.',
       whatsappUrl: buildWhatsAppConfirmationUrl(emailDetails, 'attendee'),
     });
   } catch (err: any) {

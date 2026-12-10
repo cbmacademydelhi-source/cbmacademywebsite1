@@ -62,6 +62,11 @@ function parsePositiveNumber(val: unknown): number {
 }
 
 const CONFIRMATION_EMAIL_SUBJECT = 'Registration Confirmed | CBM Academy';
+const CBM_WHATSAPP_NUMBER = '919211583150';
+const CBM_WHATSAPP_DISPLAY = '+91 92115 83150';
+const CBM_ACADEMY_EMAIL = 'office@cbmacademy.in';
+const CBM_ACADEMY_ADDRESS =
+  'E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025';
 const sentConfirmationPaymentIds = new Set<string>();
 
 function cleanText(val: unknown): string {
@@ -96,16 +101,110 @@ function formatInrAmount(amount: number): string {
     : `₹${amount.toFixed(2)}`;
 }
 
+function stripListPrefix(line: string): string {
+  return line
+    .trim()
+    .replace(/^(?:[-•*–—]|(?:\d+[.)]))\s+/, '')
+    .trim();
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return stripListPrefix(item);
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          const heading = cleanText(obj.title || obj.name || obj.module || obj.label);
+          const detail = cleanText(obj.description || obj.summary || obj.details || obj.topics);
+          if (heading && detail) return `${heading} — ${detail}`;
+          return heading || detail;
+        }
+        return '';
+      })
+      .filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => stripListPrefix(l))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function formatIsoDateForDisplay(rawDate: string): string {
+  const trimmed = rawDate.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const dt = new Date(`${trimmed}T00:00:00+05:30`);
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toLocaleDateString('en-IN', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'Asia/Kolkata',
+      });
+    }
+  }
+  return trimmed;
+}
+
+function format24hTimeForDisplay(rawTime: string): string {
+  const trimmed = rawTime.trim();
+  if (!trimmed) return '';
+  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(trimmed);
+  if (match) {
+    const h24 = Number(match[1]);
+    const mins = match[2];
+    if (h24 >= 0 && h24 <= 23) {
+      const period = h24 >= 12 ? 'PM' : 'AM';
+      const h12 = h24 % 12 || 12;
+      return `${h12}:${mins} ${period} IST`;
+    }
+  }
+  return /\b(IST|UTC|GMT)\b/i.test(trimmed) ? trimmed : `${trimmed} IST`;
+}
+
+function formatDurationDisplay(durationMinutes: unknown, durationStr: unknown): string {
+  const mins = typeof durationMinutes === 'number' ? durationMinutes : Number(durationMinutes);
+  if (Number.isFinite(mins) && mins > 0) {
+    if (mins >= 60 && mins % 30 === 0) {
+      const hours = mins / 60;
+      const hrsLabel = hours === 1 ? '1 Hour' : `${hours} Hours`;
+      return `${mins} mins (${hrsLabel})`;
+    }
+    return `${mins} mins`;
+  }
+  return cleanText(durationStr);
+}
+
+const EXPLORE_OR_SYLLABUS_HEADING_RE =
+  /^(?:what\s+you(?:'|’)?ll\s+explore|what\s+you\s+will\s+explore|topics?\s+(?:you(?:'|’)?ll|you\s+will)\s+explore|course\s+syllabus(?:\s*(?:&|and)\s*modules?)?|syllabus|course\s+modules?|modules?(?:\s+covered)?|curriculum)\s*:?\s*$/i;
+const TAKEAWAYS_HEADING_RE =
+  /^(?:key\s+takeaways?|what\s+you(?:'|’)?ll\s+learn|what\s+you\s+will\s+learn|learning\s+outcomes?)\s*:?\s*$/i;
+const SCHEDULE_HEADING_RE =
+  /^(?:weekly\s+class\s+schedule|weekly\s+schedule|class\s+schedule|batch\s+schedule|schedule)\s*:?\s*$/i;
+const INSTRUCTIONS_HEADING_RE =
+  /^(?:important\s+instructions?(?:\s+for\s+students?)?|joining\s+instructions?|student\s+instructions?|instructions?)\s*:?\s*$/i;
+
 interface DynamicWebinarEmailFields {
   title: string;
+  courseDetails: string;
   date: string;
   startTime: string;
   duration: string;
-  venue: string;
+  weeklySchedule: string;
+  classroomAddress: string;
   meetingUrl: string | null;
   host: string;
+  syllabusModules: string[];
+  learningOutcomes: string[];
   instructions: string;
   whatsappGroupUrl: string | null;
+  startDatetime: string | null;
 }
 
 function resolveDynamicWebinarEmailFields(
@@ -114,64 +213,169 @@ function resolveDynamicWebinarEmailFields(
 ): DynamicWebinarEmailFields {
   const title = cleanText(webinar?.title) || cleanText(fallbackTitle);
   const host = cleanText(webinar?.host || webinar?.host_name || webinar?.instructor);
-  const venue = cleanText(
-    webinar?.venue || webinar?.venue_address || webinar?.location || webinar?.address
+  const classroomAddress = cleanText(
+    webinar?.classroom_address ||
+      webinar?.venue_address ||
+      webinar?.venue ||
+      webinar?.location ||
+      webinar?.address
   );
   const meetingUrl = safeHttpUrl(
     webinar?.meeting_url || webinar?.meeting_link || webinar?.online_meeting_link
   );
   const whatsappGroupUrl = safeHttpUrl(webinar?.whatsapp_group_url);
-  const instructions = cleanText(
-    webinar?.joining_instructions || webinar?.instructions || webinar?.description
+  const startDatetime = cleanText(webinar?.start_datetime) || null;
+
+  // Parse structured sections from description (introduction, syllabus/modules, outcomes, schedule, instructions)
+  const rawDescription = cleanText(webinar?.course_details || webinar?.description).replace(
+    /\r\n/g,
+    '\n'
   );
+  const introLines: string[] = [];
+  const parsedModules: string[] = [];
+  const parsedOutcomes: string[] = [];
+  const parsedScheduleLines: string[] = [];
+  const parsedInstructionLines: string[] = [];
 
-  let date = cleanText(webinar?.display_date || webinar?.date);
-  let startTime = cleanText(webinar?.display_time || webinar?.time);
+  let section: 'intro' | 'modules' | 'outcomes' | 'schedule' | 'instructions' = 'intro';
+  for (const rawLine of rawDescription.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (EXPLORE_OR_SYLLABUS_HEADING_RE.test(trimmed)) {
+      section = 'modules';
+      continue;
+    }
+    if (TAKEAWAYS_HEADING_RE.test(trimmed)) {
+      section = 'outcomes';
+      continue;
+    }
+    if (SCHEDULE_HEADING_RE.test(trimmed)) {
+      section = 'schedule';
+      continue;
+    }
+    if (INSTRUCTIONS_HEADING_RE.test(trimmed)) {
+      section = 'instructions';
+      continue;
+    }
 
-  if ((!date || !startTime) && webinar?.start_datetime) {
-    const startDt = new Date(webinar.start_datetime);
-    if (!Number.isNaN(startDt.getTime())) {
-      if (!date) {
-        date = startDt.toLocaleDateString('en-IN', {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-          timeZone: 'Asia/Kolkata',
-        });
-      }
-      if (!startTime) {
-        startTime =
-          startDt.toLocaleTimeString('en-IN', {
-            hour: 'numeric',
-            minute: '2-digit',
-            hour12: true,
-            timeZone: 'Asia/Kolkata',
-          }) + ' IST';
-      }
+    if (section === 'intro') {
+      introLines.push(rawLine);
+    } else if (section === 'modules') {
+      const cleaned = stripListPrefix(trimmed);
+      if (cleaned) parsedModules.push(cleaned);
+    } else if (section === 'outcomes') {
+      const cleaned = stripListPrefix(trimmed);
+      if (cleaned) parsedOutcomes.push(cleaned);
+    } else if (section === 'schedule') {
+      if (trimmed) parsedScheduleLines.push(trimmed);
+    } else if (section === 'instructions') {
+      if (trimmed) parsedInstructionLines.push(trimmed);
     }
   }
 
-  if (startTime && !/\b(IST|UTC|GMT)\b/i.test(startTime)) {
-    startTime = `${startTime} IST`;
+  const courseDetails = introLines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  const explicitModules = normalizeStringList(
+    webinar?.syllabus ||
+      webinar?.modules ||
+      webinar?.course_modules ||
+      webinar?.curriculum ||
+      webinar?.what_you_will_explore
+  );
+  const explicitOutcomes = normalizeStringList(
+    webinar?.what_you_will_learn || webinar?.key_takeaways || webinar?.learning_outcomes
+  );
+
+  const syllabusModules = explicitModules.length > 0 ? explicitModules : parsedModules;
+  const learningOutcomes = explicitOutcomes.length > 0 ? explicitOutcomes : parsedOutcomes;
+
+  const weeklySchedule =
+    cleanText(
+      webinar?.weekly_schedule ||
+        webinar?.class_schedule ||
+        webinar?.batch_schedule ||
+        webinar?.schedule
+    ) || parsedScheduleLines.join('\n');
+
+  const instructions =
+    cleanText(
+      webinar?.joining_instructions || webinar?.student_instructions || webinar?.instructions
+    ) || parsedInstructionLines.join('\n');
+
+  let date = '';
+  let startTime = '';
+
+  if (startDatetime) {
+    const startDt = new Date(startDatetime);
+    if (!Number.isNaN(startDt.getTime())) {
+      date = startDt.toLocaleDateString('en-IN', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'Asia/Kolkata',
+      });
+      startTime =
+        startDt.toLocaleTimeString('en-IN', {
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+          timeZone: 'Asia/Kolkata',
+        }) + ' IST';
+    }
   }
 
-  let duration = cleanText(webinar?.duration);
-  if (!duration && typeof webinar?.duration_minutes === 'number' && webinar.duration_minutes > 0) {
-    duration = `${webinar.duration_minutes} mins`;
+  if (!date) {
+    date = formatIsoDateForDisplay(cleanText(webinar?.display_date || webinar?.date));
   }
+  if (!startTime) {
+    startTime = format24hTimeForDisplay(cleanText(webinar?.display_time || webinar?.time));
+  }
+
+  const duration = formatDurationDisplay(webinar?.duration_minutes, webinar?.duration);
 
   return {
     title,
+    courseDetails,
     date,
     startTime,
     duration,
-    venue,
+    weeklySchedule,
+    classroomAddress,
     meetingUrl,
     host,
+    syllabusModules,
+    learningOutcomes,
     instructions,
     whatsappGroupUrl,
+    startDatetime,
   };
+}
+
+function buildCbmWhatsAppConfirmationUrl(params: {
+  studentName: string;
+  webinarTitle: string;
+  registrationReference: string;
+  paymentId: string;
+  amountPaidInINR: number;
+  date: string;
+  startTime: string;
+}): string {
+  const amountDisplay = formatInrAmount(params.amountPaidInINR);
+  const scheduleParts = [params.date, params.startTime].filter(Boolean);
+  const lines = [
+    `Hi CBM Academy, I just completed my registration for "${params.webinarTitle || 'CBM Academy Program'}".`,
+    params.studentName ? `Name: ${params.studentName}` : '',
+    params.registrationReference ? `Ref ID: ${params.registrationReference}` : '',
+    params.paymentId
+      ? `Payment ID: ${params.paymentId}${amountDisplay ? ` (${amountDisplay} Verified)` : ''}`
+      : '',
+    scheduleParts.length > 0 ? `Schedule: ${scheduleParts.join(' • ')}` : '',
+    'Please share the joining details and session reminders on WhatsApp.',
+  ].filter(Boolean);
+  return `https://wa.me/${CBM_WHATSAPP_NUMBER}?text=${encodeURIComponent(lines.join('\n'))}`;
 }
 
 function buildRegistrationConfirmationEmail(params: {
@@ -180,17 +384,30 @@ function buildRegistrationConfirmationEmail(params: {
   amountPaidInINR: number;
   paymentId: string;
   registrationReference: string;
+  whatsappConfirmationUrl: string;
 }): { subject: string; html: string; text: string } {
-  const { studentName, webinar, amountPaidInINR, paymentId, registrationReference } = params;
+  const {
+    studentName,
+    webinar,
+    amountPaidInINR,
+    paymentId,
+    registrationReference,
+    whatsappConfirmationUrl,
+  } = params;
   const amountDisplay = formatInrAmount(amountPaidInINR);
   const hasStudentName = Boolean(studentName);
   const hasTitle = Boolean(webinar.title);
+  const courseDetailsHtml = webinar.courseDetails
+    ? escapeHtml(webinar.courseDetails).replace(/\r?\n/g, '<br />')
+    : '';
+  const weeklyScheduleHtml = webinar.weeklySchedule
+    ? escapeHtml(webinar.weeklySchedule).replace(/\r?\n/g, '<br />')
+    : '';
   const instructionsHtml = webinar.instructions
     ? escapeHtml(webinar.instructions).replace(/\r?\n/g, '<br />')
     : '';
 
-  const detailRows: Array<{ label: string; valueHtml: string; valueText: string; mono?: boolean }> =
-    [];
+  const detailRows: Array<{ label: string; valueHtml: string; valueText: string }> = [];
 
   if (hasStudentName) {
     detailRows.push({
@@ -206,37 +423,44 @@ function buildRegistrationConfirmationEmail(params: {
   });
   if (hasTitle) {
     detailRows.push({
-      label: 'Course / Webinar',
+      label: 'Course / Masterclass',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.title)}</span>`,
       valueText: webinar.title,
     });
   }
+  if (webinar.duration) {
+    detailRows.push({
+      label: 'Course Duration',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.duration)}</span>`,
+      valueText: webinar.duration,
+    });
+  }
   if (webinar.date) {
     detailRows.push({
-      label: 'Date',
+      label: 'Class Date',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.date)}</span>`,
       valueText: webinar.date,
     });
   }
   if (webinar.startTime) {
     detailRows.push({
-      label: 'Start Time',
+      label: 'Class Timing',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.startTime)}</span>`,
       valueText: webinar.startTime,
     });
   }
-  if (webinar.duration) {
+  if (webinar.weeklySchedule) {
     detailRows.push({
-      label: 'Duration',
-      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.duration)}</span>`,
-      valueText: webinar.duration,
+      label: 'Weekly Class Schedule',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${weeklyScheduleHtml}</span>`,
+      valueText: webinar.weeklySchedule,
     });
   }
-  if (webinar.venue) {
+  if (webinar.classroomAddress) {
     detailRows.push({
-      label: 'Venue',
-      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.venue)}</span>`,
-      valueText: webinar.venue,
+      label: 'Offline Classroom Address',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.classroomAddress)}</span>`,
+      valueText: webinar.classroomAddress,
     });
   }
   if (webinar.meetingUrl) {
@@ -248,7 +472,7 @@ function buildRegistrationConfirmationEmail(params: {
   }
   if (webinar.host) {
     detailRows.push({
-      label: 'Host',
+      label: 'Instructor / Host',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(webinar.host)}</span>`,
       valueText: webinar.host,
     });
@@ -256,8 +480,8 @@ function buildRegistrationConfirmationEmail(params: {
   if (amountDisplay) {
     detailRows.push({
       label: 'Amount Paid',
-      valueHtml: `<span style="color:#072B57;font-weight:800;">${escapeHtml(amountDisplay)} (Paid)</span>`,
-      valueText: `${amountDisplay} (Paid)`,
+      valueHtml: `<span style="color:#072B57;font-weight:800;">${escapeHtml(amountDisplay)} (Verified)</span>`,
+      valueText: `${amountDisplay} (Verified)`,
     });
   }
   if (paymentId) {
@@ -265,7 +489,6 @@ function buildRegistrationConfirmationEmail(params: {
       label: 'Razorpay Payment ID',
       valueHtml: `<span style="color:#072B57;font-weight:700;font-family:monospace;">${escapeHtml(paymentId)}</span>`,
       valueText: paymentId,
-      mono: true,
     });
   }
   if (registrationReference) {
@@ -273,7 +496,6 @@ function buildRegistrationConfirmationEmail(params: {
       label: 'Registration Reference ID',
       valueHtml: `<span style="color:#EA580C;font-weight:700;font-family:monospace;">${escapeHtml(registrationReference)}</span>`,
       valueText: registrationReference,
-      mono: true,
     });
   }
 
@@ -291,7 +513,9 @@ function buildRegistrationConfirmationEmail(params: {
     'Thank you for registering with <strong>CBM Academy</strong>.',
   ];
   if (amountDisplay) {
-    introParts.push(`Your payment of <strong>${escapeHtml(amountDisplay)}</strong> has been successfully verified.`);
+    introParts.push(
+      `Your payment of <strong>${escapeHtml(amountDisplay)}</strong> has been successfully verified.`
+    );
   } else {
     introParts.push('Your payment has been successfully verified.');
   }
@@ -303,6 +527,9 @@ function buildRegistrationConfirmationEmail(params: {
     introParts.push('Your registration is officially confirmed.');
   }
 
+  const hasSyllabusSection =
+    webinar.syllabusModules.length > 0 || webinar.learningOutcomes.length > 0;
+
   const joiningBulletsHtml: string[] = [
     'Please arrive or join at least <strong>10 minutes prior</strong> to the scheduled start time.',
     `Keep your Registration Reference ID (<strong>${escapeHtml(registrationReference)}</strong>) and Razorpay Payment ID (<strong>${escapeHtml(paymentId)}</strong>) saved for your records.`,
@@ -312,13 +539,13 @@ function buildRegistrationConfirmationEmail(params: {
       'Use the <strong>Join Live Session</strong> button or Online Meeting Link above with a stable internet connection to enter on time.'
     );
   }
-  if (webinar.venue) {
+  if (webinar.classroomAddress) {
     joiningBulletsHtml.push(
-      `Please report to the venue address listed above (<strong>${escapeHtml(webinar.venue)}</strong>) with this confirmation email ready.`
+      `Please report to the classroom address listed above (<strong>${escapeHtml(webinar.classroomAddress)}</strong>) with this confirmation email ready.`
     );
   }
   joiningBulletsHtml.push(
-    'For any assistance, contact <a href="mailto:office@cbmacademy.in" style="color:#072B57;font-weight:600;">office@cbmacademy.in</a> or WhatsApp <strong>+91 92115 83150</strong>.'
+    `For joining assistance, schedule queries, or support, message us on WhatsApp at <a href="${escapeHtml(whatsappConfirmationUrl)}" target="_blank" rel="noopener noreferrer" style="color:#15803D;font-weight:700;text-decoration:underline;">${CBM_WHATSAPP_DISPLAY}</a> or email <a href="mailto:${CBM_ACADEMY_EMAIL}" style="color:#072B57;font-weight:600;">${CBM_ACADEMY_EMAIL}</a>.`
   );
 
   const html = `<!DOCTYPE html>
@@ -329,32 +556,33 @@ function buildRegistrationConfirmationEmail(params: {
   <title>${escapeHtml(CONFIRMATION_EMAIL_SUBJECT)}</title>
 </head>
 <body style="margin:0;padding:24px 12px;background-color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px;margin:0 auto;background-color:#FFFFFF;border-radius:14px;border:1px solid #E2E8F0;overflow:hidden;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:640px;margin:0 auto;background-color:#FFFFFF;border-radius:14px;border:1px solid #E2E8F0;overflow:hidden;">
     <tr>
       <td style="background-color:#072B57;padding:30px 28px;text-align:center;">
         <p style="margin:0 0 8px;color:#FED7AA;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1.4px;">CBM Academy &bull; New Delhi</p>
-        <h1 style="margin:0 0 10px;color:#FFFFFF;font-size:24px;font-weight:800;line-height:1.25;">Registration Successful!</h1>
+        <h1 style="margin:0 0 10px;color:#FFFFFF;font-size:24px;font-weight:800;line-height:1.25;">Registration Confirmed!</h1>
         <span style="display:inline-block;padding:5px 14px;border-radius:999px;background-color:#10B981;color:#FFFFFF;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.6px;">Payment Verified &bull; Seat Confirmed</span>
       </td>
     </tr>
     <tr>
       <td style="padding:28px 28px 24px;">
         <p style="margin:0 0 12px;font-size:15px;color:#072B57;">${hasStudentName ? `Dear <strong>${escapeHtml(studentName)}</strong>,` : 'Hello,'}</p>
-        <p style="margin:0 0 20px;font-size:14px;color:#475569;line-height:1.65;">${introParts.join(' ')}</p>
+        <p style="margin:0 0 20px;font-size:14px;color:#475569;line-height:1.65;">${introParts.join(' ')} Below are your complete course, schedule, and support details.</p>
         ${
           hasTitle
             ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFF7ED;border:1px solid #FED7AA;border-radius:10px;margin-bottom:20px;">
           <tr><td style="padding:16px 18px;">
-            <p style="margin:0 0 4px;font-size:11px;font-weight:800;color:#EA580C;text-transform:uppercase;letter-spacing:0.8px;">Selected Course / Webinar</p>
+            <p style="margin:0 0 4px;font-size:11px;font-weight:800;color:#EA580C;text-transform:uppercase;letter-spacing:0.8px;">Selected Course / Masterclass</p>
             <h2 style="margin:0;font-size:18px;font-weight:800;color:#072B57;line-height:1.35;">${escapeHtml(webinar.title)}</h2>
-            ${webinar.host ? `<p style="margin:6px 0 0;font-size:12px;color:#64748B;">Host: <strong style="color:#072B57;">${escapeHtml(webinar.host)}</strong></p>` : ''}
+            ${webinar.host ? `<p style="margin:6px 0 0;font-size:12px;color:#64748B;">Instructor / Host: <strong style="color:#072B57;">${escapeHtml(webinar.host)}</strong></p>` : ''}
+            ${courseDetailsHtml ? `<p style="margin:10px 0 0;font-size:13px;color:#334155;line-height:1.6;">${courseDetailsHtml}</p>` : ''}
           </td></tr>
         </table>`
             : ''
         }
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;margin-bottom:22px;">
           <tr><td style="padding:14px 18px 6px;">
-            <p style="margin:0;font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:0.8px;">Registration &amp; Payment Details</p>
+            <p style="margin:0;font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:0.8px;">Enrollment, Schedule &amp; Payment Summary</p>
           </td></tr>
           <tr><td style="padding:6px 18px 14px;">
             <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="font-size:13px;border-collapse:collapse;">
@@ -363,25 +591,60 @@ function buildRegistrationConfirmationEmail(params: {
           </td></tr>
         </table>
         ${
-          webinar.meetingUrl || webinar.whatsappGroupUrl
-            ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;"><tr><td align="center">${
-                webinar.meetingUrl
-                  ? `<a href="${escapeHtml(webinar.meetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;margin:4px;background-color:#FF6B00;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join Live Session</a>`
-                  : ''
-              }${
-                webinar.whatsappGroupUrl
-                  ? `<a href="${escapeHtml(webinar.whatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 22px;margin:4px;background-color:#16A34A;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join WhatsApp Group</a>`
-                  : ''
-              }</td></tr></table>`
+          hasSyllabusSection
+            ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;margin-bottom:22px;">
+          <tr><td style="padding:16px 18px;">
+            <p style="margin:0 0 10px;font-size:12px;font-weight:800;color:#072B57;text-transform:uppercase;letter-spacing:0.7px;">Course Syllabus &amp; Modules</p>
+            ${
+              webinar.syllabusModules.length > 0
+                ? `<ol style="margin:0${webinar.learningOutcomes.length > 0 ? ' 0 14px' : ''};padding-left:20px;font-size:13px;color:#334155;line-height:1.65;">
+              ${webinar.syllabusModules.map((item) => `<li style="margin-bottom:4px;">${escapeHtml(item)}</li>`).join('\n              ')}
+            </ol>`
+                : ''
+            }
+            ${
+              webinar.learningOutcomes.length > 0
+                ? `<p style="margin:0 0 6px;font-size:11px;font-weight:800;color:#EA580C;text-transform:uppercase;letter-spacing:0.6px;">Key Learning Outcomes</p>
+            <ul style="margin:0;padding-left:18px;font-size:13px;color:#334155;line-height:1.65;">
+              ${webinar.learningOutcomes.map((item) => `<li style="margin-bottom:4px;">${escapeHtml(item)}</li>`).join('\n              ')}
+            </ul>`
+                : ''
+            }
+          </td></tr>
+        </table>`
             : ''
         }
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;">
+          <tr><td align="center">
+            ${
+              webinar.meetingUrl
+                ? `<a href="${escapeHtml(webinar.meetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 20px;margin:4px;background-color:#FF6B00;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join Live Session</a>`
+                : ''
+            }
+            ${
+              webinar.whatsappGroupUrl
+                ? `<a href="${escapeHtml(webinar.whatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 20px;margin:4px;background-color:#15803D;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">Join WhatsApp Group</a>`
+                : ''
+            }
+            <a href="${escapeHtml(whatsappConfirmationUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 20px;margin:4px;background-color:#16A34A;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">WhatsApp Support (${CBM_WHATSAPP_DISPLAY})</a>
+          </td></tr>
+        </table>
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFBEB;border:1px solid #FDE68A;border-left:4px solid #FF6B00;border-radius:8px;margin-bottom:22px;">
           <tr><td style="padding:16px 18px;">
-            <p style="margin:0 0 8px;font-size:13px;font-weight:800;color:#072B57;text-transform:uppercase;letter-spacing:0.5px;">Important Joining Instructions &amp; Details</p>
+            <p style="margin:0 0 8px;font-size:13px;font-weight:800;color:#072B57;text-transform:uppercase;letter-spacing:0.5px;">Important Instructions for Students</p>
             ${instructionsHtml ? `<p style="margin:0 0 10px;font-size:12.5px;color:#334155;line-height:1.55;">${instructionsHtml}</p>` : ''}
             <ul style="margin:0;padding-left:18px;font-size:12.5px;color:#475569;line-height:1.65;">
               ${joiningBulletsHtml.map((item) => `<li>${item}</li>`).join('\n              ')}
             </ul>
+          </td></tr>
+        </table>
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;margin-bottom:22px;">
+          <tr><td style="padding:14px 18px;">
+            <p style="margin:0 0 6px;font-size:11px;font-weight:800;color:#072B57;text-transform:uppercase;letter-spacing:0.7px;">CBM Academy Contact &amp; Student Support</p>
+            <p style="margin:0 0 4px;font-size:12.5px;color:#334155;"><strong>WhatsApp Support:</strong> <a href="${escapeHtml(whatsappConfirmationUrl)}" target="_blank" rel="noopener noreferrer" style="color:#15803D;font-weight:700;text-decoration:none;">${CBM_WHATSAPP_DISPLAY}</a></p>
+            <p style="margin:0 0 4px;font-size:12.5px;color:#334155;"><strong>Email:</strong> <a href="mailto:${CBM_ACADEMY_EMAIL}" style="color:#072B57;font-weight:600;text-decoration:none;">${CBM_ACADEMY_EMAIL}</a></p>
+            <p style="margin:0 0 4px;font-size:12.5px;color:#334155;"><strong>Campus Address:</strong> ${CBM_ACADEMY_ADDRESS}</p>
+            <p style="margin:0;font-size:12px;color:#64748B;"><strong>Support Hours:</strong> Monday to Saturday, 11:00 AM – 6:00 PM IST</p>
           </td></tr>
         </table>
         <p style="margin:0 0 10px;font-size:14px;color:#334155;line-height:1.65;">Thank you for choosing <strong>CBM Academy</strong>. We look forward to welcoming you${hasTitle ? ` to <strong>${escapeHtml(webinar.title)}</strong>` : ''} and supporting your learning journey.</p>
@@ -391,7 +654,7 @@ function buildRegistrationConfirmationEmail(params: {
     <tr>
       <td style="background-color:#F8FAFC;padding:18px 24px;text-align:center;font-size:12px;color:#64748B;border-top:1px solid #E2E8F0;">
         <p style="margin:0 0 4px;color:#072B57;font-weight:700;">CBM Academy Digital Marketing Institute</p>
-        <p style="margin:0;">E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025 &bull; office@cbmacademy.in &bull; +91 92115 83150</p>
+        <p style="margin:0;">${CBM_ACADEMY_ADDRESS} &bull; ${CBM_ACADEMY_EMAIL} &bull; ${CBM_WHATSAPP_DISPLAY}</p>
       </td>
     </tr>
   </table>
@@ -412,30 +675,51 @@ function buildRegistrationConfirmationEmail(params: {
         ? `Your registration for "${webinar.title}" is officially confirmed.`
         : `Your registration is officially confirmed.`,
     ].join(' '),
+    ...(webinar.courseDetails ? [``, `COURSE / MASTERCLASS DETAILS`, webinar.courseDetails] : []),
     ``,
-    `REGISTRATION & PAYMENT DETAILS`,
+    `ENROLLMENT, SCHEDULE & PAYMENT SUMMARY`,
     ...detailRows.map((row) => `- ${row.label}: ${row.valueText}`),
     ...(webinar.whatsappGroupUrl ? [`- WhatsApp Group: ${webinar.whatsappGroupUrl}`] : []),
+    ...(hasSyllabusSection
+      ? [
+          ``,
+          `COURSE SYLLABUS & MODULES`,
+          ...webinar.syllabusModules.map((item, idx) => `${idx + 1}. ${item}`),
+          ...(webinar.learningOutcomes.length > 0
+            ? [
+                ...(webinar.syllabusModules.length > 0 ? [``] : []),
+                `Key Learning Outcomes:`,
+                ...webinar.learningOutcomes.map((item) => `- ${item}`),
+              ]
+            : []),
+        ]
+      : []),
     ``,
-    `IMPORTANT JOINING INSTRUCTIONS & DETAILS`,
+    `IMPORTANT INSTRUCTIONS FOR STUDENTS`,
     ...(webinar.instructions ? [webinar.instructions, ``] : []),
     `- Please arrive or join at least 10 minutes prior to the scheduled start time.`,
     `- Keep your Registration Reference ID (${registrationReference}) and Razorpay Payment ID (${paymentId}) saved for your records.`,
     ...(webinar.meetingUrl
       ? [`- Use your Online Meeting Link above with a stable internet connection to enter on time.`]
       : []),
-    ...(webinar.venue
-      ? [`- Please report to the venue address (${webinar.venue}) with this confirmation email ready.`]
+    ...(webinar.classroomAddress
+      ? [
+          `- Please report to the classroom address (${webinar.classroomAddress}) with this confirmation email ready.`,
+        ]
       : []),
-    `- For assistance, contact office@cbmacademy.in or WhatsApp +91 92115 83150.`,
+    `- For support, message us on WhatsApp (${CBM_WHATSAPP_DISPLAY}): ${whatsappConfirmationUrl}`,
+    ``,
+    `CBM ACADEMY CONTACT DETAILS`,
+    `- WhatsApp Support: ${CBM_WHATSAPP_DISPLAY} (${whatsappConfirmationUrl})`,
+    `- Email: ${CBM_ACADEMY_EMAIL}`,
+    `- Address: ${CBM_ACADEMY_ADDRESS}`,
+    `- Support Hours: Monday to Saturday, 11:00 AM – 6:00 PM IST`,
     ``,
     `Thank you for choosing CBM Academy. We look forward to welcoming you${hasTitle ? ` to "${webinar.title}"` : ''}!`,
     ``,
     `Warm regards,`,
     `Team CBM Academy`,
     `CBM Academy Digital Marketing Institute, New Delhi`,
-    `E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025`,
-    `office@cbmacademy.in | +91 92115 83150`,
   ].join('\n');
 
   return {
@@ -466,7 +750,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
           success: false,
           verified: false,
           code: 'SECRET_NOT_CONFIGURED',
-          message: 'Payment verification secret is not configured in Supabase Secrets.',
+          message: 'RAZORPAY_KEY_SECRET is not configured in Supabase Secrets.',
         },
         503
       );
@@ -502,8 +786,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const webinarId =
       typeof body?.webinarId === 'string' ? body.webinarId.trim() : '';
     const expectedAmountPaiseInput =
-      typeof body?.expected_amount_paise === 'number' && Number.isFinite(body.expected_amount_paise)
-        ? Math.round(body.expected_amount_paise)
+      typeof body?.expectedAmountPaise === 'number' && Number.isFinite(body.expectedAmountPaise)
+        ? Math.round(body.expectedAmountPaise)
+        : typeof body?.amount === 'number' && Number.isFinite(body.amount)
+        ? Math.round(body.amount)
         : undefined;
 
     if (!orderId || !paymentId || !signature) {
@@ -557,71 +843,78 @@ Deno.serve(async (req: Request): Promise<Response> => {
       );
     }
 
-    // 3. Cross-check payment record directly with Razorpay API when RAZORPAY_KEY_ID is present
-    let paidAmountPaise: number | undefined;
+    // 3. Optional server-side Razorpay Payment API cross-check when RAZORPAY_KEY_ID is configured
+    let paidAmountPaise: number | undefined = expectedAmountPaiseInput;
     if (keyId) {
-      const authHeader = `Basic ${btoa(`${keyId}:${keySecret}`)}`;
-      const rzpRes = await fetch(
-        `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
-        {
-          method: 'GET',
-          headers: { Authorization: authHeader },
+      try {
+        const authHeader = `Basic ${btoa(`${keyId}:${keySecret}`)}`;
+        const rzpRes = await fetch(
+          `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
+          {
+            method: 'GET',
+            headers: { Authorization: authHeader },
+          }
+        );
+
+        if (!rzpRes.ok) {
+          return jsonResponse(
+            {
+              success: false,
+              verified: false,
+              code: 'GATEWAY_CONFIRMATION_FAILED',
+              message: 'Unable to confirm payment record with Razorpay.',
+            },
+            400
+          );
         }
-      );
 
-      if (!rzpRes.ok) {
-        return jsonResponse(
-          {
-            success: false,
-            verified: false,
-            code: 'GATEWAY_CONFIRMATION_FAILED',
-            message: 'Unable to confirm payment record with Razorpay.',
-          },
-          400
-        );
-      }
+        const paymentRecord = await rzpRes.json().catch(() => null);
+        if (paymentRecord?.order_id && paymentRecord.order_id !== orderId) {
+          return jsonResponse(
+            {
+              success: false,
+              verified: false,
+              code: 'ORDER_ID_MISMATCH',
+              message: 'Payment does not match the created Razorpay order.',
+            },
+            400
+          );
+        }
 
-      const paymentRecord = await rzpRes.json();
-      if (paymentRecord?.order_id && paymentRecord.order_id !== orderId) {
-        return jsonResponse(
-          {
-            success: false,
-            verified: false,
-            code: 'ORDER_ID_MISMATCH',
-            message: 'Payment does not match the created Razorpay order.',
-          },
-          400
-        );
-      }
+        const paymentStatus = String(paymentRecord?.status || '').toLowerCase();
+        if (paymentStatus && paymentStatus !== 'captured' && paymentStatus !== 'authorized') {
+          return jsonResponse(
+            {
+              success: false,
+              verified: false,
+              code: 'PAYMENT_NOT_CAPTURED',
+              message: `Payment is not completed (status: ${paymentStatus}).`,
+            },
+            400
+          );
+        }
 
-      const status = String(paymentRecord?.status || '').toLowerCase();
-      if (status !== 'captured' && status !== 'authorized') {
-        return jsonResponse(
-          {
-            success: false,
-            verified: false,
-            code: 'PAYMENT_NOT_CAPTURED',
-            message: `Payment is not completed (status: ${status || 'unknown'}).`,
-          },
-          400
-        );
-      }
-
-      if (typeof paymentRecord?.amount === 'number' && Number.isFinite(paymentRecord.amount)) {
-        paidAmountPaise = Math.round(paymentRecord.amount);
+        if (
+          typeof paymentRecord?.amount === 'number' &&
+          Number.isFinite(paymentRecord.amount) &&
+          paymentRecord.amount > 0
+        ) {
+          paidAmountPaise = Math.round(paymentRecord.amount);
+        }
+      } catch (gwErr: any) {
+        console.warn('[verify-razorpay-payment] Gateway verification check failed:', gwErr?.message);
       }
     }
 
-    // 4. Optional Supabase DB cross-check & direct persistence (supports static hosting too)
+    // 4. Authoritative webinar lookup, amount check, and Supabase registration update (non-fatal)
     let webinarDetails: Record<string, any> | null = null;
-    let referenceCode: string | null = null;
+    let referenceCode = `CBM-WEB-2026-${orderId.slice(-6).toUpperCase()}`;
     let matchedRegRow: Record<string, any> | null = null;
     let matchedSubmissionId: string | null = null;
     let updatedSubmissionFormData: Record<string, any> | null = null;
-    let confirmationEmailAlreadySent = sentConfirmationPaymentIds.has(paymentId);
-    const paidAtIso = new Date().toISOString();
+    let confirmationEmailAlreadySent = false;
 
-    const sbHeaders =
+    const sbHeaders: Record<string, string> | null =
       supabaseUrl && serviceRoleKey
         ? {
             apikey: serviceRoleKey,
@@ -632,58 +925,50 @@ Deno.serve(async (req: Request): Promise<Response> => {
         : null;
 
     if (supabaseUrl && serviceRoleKey && sbHeaders) {
-      // Fetch authoritative webinar details for price & meeting/WhatsApp links
-      if (webinarId) {
-        try {
+      try {
+        // Fetch authoritative webinar details from Supabase
+        if (webinarId) {
           const wRes = await fetch(
             `${supabaseUrl}/rest/v1/webinars?id=eq.${encodeURIComponent(webinarId)}&select=*&limit=1`,
             { headers: sbHeaders }
           );
           if (wRes.ok) {
-            const wRows = await wRes.json();
+            const wRows = await wRes.json().catch(() => []);
             if (Array.isArray(wRows) && wRows[0]) {
               webinarDetails = wRows[0];
             }
           }
-        } catch {
-          // Non-fatal
         }
-      }
 
-      const authoritativeInr =
-        parsePositiveNumber(webinarDetails?.price) ||
-        (typeof expectedAmountPaiseInput === 'number' && expectedAmountPaiseInput > 0
-          ? expectedAmountPaiseInput / 100
-          : parsePositiveNumber(body?.amount));
-
-      if (paidAmountPaise && authoritativeInr > 0) {
-        const expectedPaise = Math.round(authoritativeInr * 100);
-        if (paidAmountPaise !== expectedPaise) {
-          return jsonResponse(
-            {
-              success: false,
-              verified: false,
-              code: 'AMOUNT_MISMATCH',
-              message: 'Payment verification failed due to amount mismatch.',
-            },
-            400
-          );
+        const authoritativeInr = parsePositiveNumber(webinarDetails?.price);
+        if (paidAmountPaise && authoritativeInr > 0) {
+          const expectedPaise = Math.round(authoritativeInr * 100);
+          if (paidAmountPaise !== expectedPaise) {
+            return jsonResponse(
+              {
+                success: false,
+                verified: false,
+                code: 'AMOUNT_MISMATCH',
+                message: 'Payment verification failed due to amount mismatch.',
+              },
+              400
+            );
+          }
         }
-      }
 
-      const paidAmountInINR =
-        typeof paidAmountPaise === 'number' && paidAmountPaise > 0
-          ? Math.round(paidAmountPaise) / 100
-          : authoritativeInr;
+        const paidAtIso = new Date().toISOString();
+        const paidInrForDb =
+          typeof paidAmountPaise === 'number' && paidAmountPaise > 0
+            ? paidAmountPaise / 100
+            : authoritativeInr || undefined;
 
-      // Update matching registration in webinar_registrations (if table exists)
-      if (registrationId || orderId) {
+        // Update webinar_registrations if present
+        const regPatchFilter = registrationId
+          ? `id=eq.${encodeURIComponent(registrationId)}`
+          : `razorpay_order_id=eq.${encodeURIComponent(orderId)}`;
         try {
-          const filter = registrationId
-            ? `id=eq.${encodeURIComponent(registrationId)}`
-            : `razorpay_order_id=eq.${encodeURIComponent(orderId)}`;
-          const updRes = await fetch(
-            `${supabaseUrl}/rest/v1/webinar_registrations?${filter}`,
+          const regUpdateRes = await fetch(
+            `${supabaseUrl}/rest/v1/webinar_registrations?${regPatchFilter}`,
             {
               method: 'PATCH',
               headers: sbHeaders,
@@ -694,88 +979,83 @@ Deno.serve(async (req: Request): Promise<Response> => {
                 razorpay_payment_id: paymentId,
                 razorpay_signature: signature,
                 paid_at: paidAtIso,
-                ...(paidAmountInINR > 0 ? { amount: paidAmountInINR } : {}),
+                ...(paidInrForDb ? { amount: paidInrForDb } : {}),
               }),
             }
           );
-          if (updRes.ok) {
-            const updatedRows = await updRes.json().catch(() => []);
+          if (regUpdateRes.ok) {
+            const updatedRows = await regUpdateRes.json().catch(() => []);
             if (Array.isArray(updatedRows) && updatedRows[0]) {
               matchedRegRow = updatedRows[0];
-              if (updatedRows[0].payment_reference) {
-                referenceCode = String(updatedRows[0].payment_reference);
+              if (cleanText(matchedRegRow?.payment_reference)) {
+                referenceCode = cleanText(matchedRegRow?.payment_reference);
               }
-              if (updatedRows[0].confirmation_email_sent_at) {
+              if (cleanText(matchedRegRow?.confirmation_email_sent_at)) {
                 confirmationEmailAlreadySent = true;
               }
             }
           }
-        } catch {
-          // Non-fatal if table does not exist in this project
+        } catch (regErr: any) {
+          console.warn(
+            '[verify-razorpay-payment] webinar_registrations update skipped:',
+            regErr?.message
+          );
         }
 
-        // Update matching registration in website_submissions (used when webinar_registrations is absent)
+        // Update website_submissions if present (used when registrations are saved there)
         try {
-          let matchedSubmission: any = null;
+          const subLookupQueries: string[] = [];
           if (registrationId) {
-            const byIdRes = await fetch(
-              `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(registrationId)}&select=id,form_data&limit=1`,
-              { headers: sbHeaders }
+            subLookupQueries.push(
+              `id=eq.${encodeURIComponent(registrationId)}&form_type=eq.webinar_registration&select=id,name,email,phone,course,form_data&limit=1`
             );
-            if (byIdRes.ok) {
-              const rows = await byIdRes.json().catch(() => []);
-              if (Array.isArray(rows) && rows[0]) matchedSubmission = rows[0];
-            }
+            subLookupQueries.push(
+              `form_type=eq.webinar_registration&form_data->>id=eq.${encodeURIComponent(registrationId)}&select=id,name,email,phone,course,form_data&limit=1`
+            );
           }
+          subLookupQueries.push(
+            `form_type=eq.webinar_registration&form_data->>razorpay_order_id=eq.${encodeURIComponent(orderId)}&select=id,name,email,phone,course,form_data&limit=1`
+          );
+          subLookupQueries.push(
+            `form_type=eq.webinar_registration&form_data->>orderId=eq.${encodeURIComponent(orderId)}&select=id,name,email,phone,course,form_data&limit=1`
+          );
+          subLookupQueries.push(
+            `form_type=eq.webinar_registration&form_data->>razorpay_payment_id=eq.${encodeURIComponent(paymentId)}&select=id,name,email,phone,course,form_data&limit=1`
+          );
 
-          if (!matchedSubmission) {
-            const recentRes = await fetch(
-              `${supabaseUrl}/rest/v1/website_submissions?form_type=eq.webinar_registration&select=id,form_data&order=created_at.desc&limit=50`,
-              { headers: sbHeaders }
-            );
-            if (recentRes.ok) {
-              const rows = await recentRes.json().catch(() => []);
-              if (Array.isArray(rows)) {
-                if (
-                  rows.some((row: any) => {
-                    const fd = row?.form_data || {};
-                    return (
-                      (fd.razorpay_payment_id === paymentId ||
-                        fd.confirmation_email_payment_id === paymentId) &&
-                      Boolean(fd.confirmation_email_sent_at)
-                    );
-                  })
-                ) {
-                  confirmationEmailAlreadySent = true;
-                }
-                matchedSubmission = rows.find((row: any) => {
-                  const fd = row?.form_data || {};
-                  return (
-                    (registrationId && (String(row.id) === registrationId || fd.id === registrationId)) ||
-                    fd.razorpay_order_id === orderId ||
-                    fd.orderId === orderId
-                  );
-                });
+          let existingSubmission: Record<string, any> | null = null;
+          for (const q of subLookupQueries) {
+            const sRes = await fetch(`${supabaseUrl}/rest/v1/website_submissions?${q}`, {
+              headers: sbHeaders,
+            });
+            if (sRes.ok) {
+              const sRows = await sRes.json().catch(() => []);
+              if (Array.isArray(sRows) && sRows[0]) {
+                existingSubmission = sRows[0];
+                break;
               }
             }
           }
 
-          if (matchedSubmission) {
-            const prevFd = matchedSubmission.form_data || {};
+          if (existingSubmission?.id) {
+            matchedSubmissionId = String(existingSubmission.id);
+            const prevFormData =
+              existingSubmission.form_data && typeof existingSubmission.form_data === 'object'
+                ? existingSubmission.form_data
+                : {};
+
+            if (cleanText(prevFormData.payment_reference || prevFormData.reference)) {
+              referenceCode = cleanText(prevFormData.payment_reference || prevFormData.reference);
+            }
             if (
-              Boolean(prevFd.confirmation_email_sent_at) ||
-              prevFd.confirmation_email_payment_id === paymentId
+              cleanText(prevFormData.confirmation_email_sent_at) ||
+              cleanText(prevFormData.confirmation_email_payment_id) === paymentId
             ) {
               confirmationEmailAlreadySent = true;
             }
-            referenceCode =
-              referenceCode ||
-              prevFd.payment_reference ||
-              prevFd.reference ||
-              `CBM-WEB-2026-${orderId.slice(-6).toUpperCase()}`;
-            matchedSubmissionId = String(matchedSubmission.id);
+
             updatedSubmissionFormData = {
-              ...prevFd,
+              ...prevFormData,
               payment_status: 'paid',
               registration_status: 'approved',
               razorpay_order_id: orderId,
@@ -784,8 +1064,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
               payment_reference: referenceCode,
               reference: referenceCode,
               paid_at: paidAtIso,
-              ...(paidAmountInINR > 0 ? { amount: paidAmountInINR } : {}),
+              ...(paidInrForDb ? { amount: paidInrForDb } : {}),
             };
+
             await fetch(
               `${supabaseUrl}/rest/v1/website_submissions?id=eq.${encodeURIComponent(matchedSubmissionId)}`,
               {
@@ -797,26 +1078,29 @@ Deno.serve(async (req: Request): Promise<Response> => {
               }
             );
           }
-        } catch {
-          // Non-fatal
-        }
-      }
-
-      // Cross-check duplicate email delivery by razorpay_payment_id across stored registrations
-      if (!confirmationEmailAlreadySent && paymentId) {
-        try {
-          const dupRegRes = await fetch(
-            `${supabaseUrl}/rest/v1/webinar_registrations?razorpay_payment_id=eq.${encodeURIComponent(paymentId)}&confirmation_email_sent_at=not.is.null&select=id&limit=1`,
-            { headers: sbHeaders }
+        } catch (subErr: any) {
+          console.warn(
+            '[verify-razorpay-payment] website_submissions update skipped:',
+            subErr?.message
           );
-          if (dupRegRes.ok) {
-            const dupRows = await dupRegRes.json().catch(() => []);
-            if (Array.isArray(dupRows) && dupRows.length > 0) {
-              confirmationEmailAlreadySent = true;
+        }
+
+        // Cross-check duplicate confirmation email status across tables by paymentId
+        if (!confirmationEmailAlreadySent) {
+          try {
+            const dupRegRes = await fetch(
+              `${supabaseUrl}/rest/v1/webinar_registrations?razorpay_payment_id=eq.${encodeURIComponent(paymentId)}&confirmation_email_sent_at=not.is.null&select=id&limit=1`,
+              { headers: sbHeaders }
+            );
+            if (dupRegRes.ok) {
+              const dupRows = await dupRegRes.json().catch(() => []);
+              if (Array.isArray(dupRows) && dupRows.length > 0) {
+                confirmationEmailAlreadySent = true;
+              }
             }
+          } catch {
+            // Non-fatal
           }
-        } catch {
-          // Non-fatal
         }
 
         if (!confirmationEmailAlreadySent) {
@@ -835,46 +1119,45 @@ Deno.serve(async (req: Request): Promise<Response> => {
             // Non-fatal
           }
         }
-      }
 
-      // If webinarId was not in the request body, resolve it from the saved registration and fetch webinar details
-      if (!webinarDetails) {
-        const effectiveWebinarId =
-          webinarId ||
-          cleanText(matchedRegRow?.webinar_id) ||
-          cleanText(updatedSubmissionFormData?.webinar_id || updatedSubmissionFormData?.webinarId);
-        if (effectiveWebinarId) {
-          try {
-            const wRes = await fetch(
-              `${supabaseUrl}/rest/v1/webinars?id=eq.${encodeURIComponent(effectiveWebinarId)}&select=*&limit=1`,
+        // Fallback webinar fetch using webinar_id from the matched registration record
+        if (!webinarDetails) {
+          const fallbackWebinarId =
+            cleanText(matchedRegRow?.webinar_id) ||
+            cleanText(updatedSubmissionFormData?.webinar_id || updatedSubmissionFormData?.webinarId);
+          if (fallbackWebinarId) {
+            const wRes2 = await fetch(
+              `${supabaseUrl}/rest/v1/webinars?id=eq.${encodeURIComponent(fallbackWebinarId)}&select=*&limit=1`,
               { headers: sbHeaders }
             );
-            if (wRes.ok) {
-              const wRows = await wRes.json().catch(() => []);
-              if (Array.isArray(wRows) && wRows[0]) {
-                webinarDetails = wRows[0];
+            if (wRes2.ok) {
+              const wRows2 = await wRes2.json().catch(() => []);
+              if (Array.isArray(wRows2) && wRows2[0]) {
+                webinarDetails = wRows2[0];
               }
             }
-          } catch {
-            // Non-fatal
           }
         }
+      } catch (dbErr: any) {
+        console.warn('[verify-razorpay-payment] Supabase DB sync error:', dbErr?.message);
       }
     }
 
     const paidAmountInINR =
       typeof paidAmountPaise === 'number' && paidAmountPaise > 0
-        ? Math.round(paidAmountPaise) / 100
-        : parsePositiveNumber(webinarDetails?.price) || parsePositiveNumber(body?.amount);
+        ? paidAmountPaise / 100
+        : parsePositiveNumber(webinarDetails?.price) ||
+          parsePositiveNumber(matchedRegRow?.amount) ||
+          parsePositiveNumber(updatedSubmissionFormData?.amount);
 
     const finalReference = referenceCode || `CBM-WEB-2026-${orderId.slice(-6).toUpperCase()}`;
     const dynamicWebinar = resolveDynamicWebinarEmailFields(
       webinarDetails,
-      cleanText(updatedSubmissionFormData?.webinar_title || updatedSubmissionFormData?.webinarTitle) ||
-        cleanText(body?.webinarTitle)
+      cleanText(matchedRegRow?.webinar_title) ||
+        cleanText(updatedSubmissionFormData?.webinar_title || updatedSubmissionFormData?.webinarTitle)
     );
 
-    // 5. Additional CBM Academy Registration Confirmation Email via Resend (only after successful server-side verification)
+    // 5. Additional CBM Academy Registration Confirmation Email via Resend
     let emailConfirmationSent = false;
     let emailConfirmationId: string | null = null;
     let emailConfirmationDuplicatePrevented = false;
@@ -891,10 +1174,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
           updatedSubmissionFormData?.fullName ||
           updatedSubmissionFormData?.name
       );
+
     const resendApiKey = cleanText(Deno.env.get('RESEND_API_KEY'));
     const resendFromEmail = cleanText(Deno.env.get('RESEND_FROM_EMAIL'));
 
-    if (confirmationEmailAlreadySent) {
+    const whatsappConfirmationUrl = buildCbmWhatsAppConfirmationUrl({
+      studentName: recipientName,
+      webinarTitle: dynamicWebinar.title,
+      registrationReference: finalReference,
+      paymentId,
+      amountPaidInINR: paidAmountInINR,
+      date: dynamicWebinar.date,
+      startTime: dynamicWebinar.startTime,
+    });
+
+    if (sentConfirmationPaymentIds.has(paymentId) || confirmationEmailAlreadySent) {
       emailConfirmationSent = true;
       emailConfirmationDuplicatePrevented = true;
       console.log(
@@ -902,7 +1196,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         { paymentId, recipientEmail: recipientEmail || null }
       );
     } else if (!recipientEmail) {
-      console.error(
+      console.warn(
         '[verify-razorpay-payment] Confirmation email skipped: student email address is unavailable.',
         { paymentId, registrationId: registrationId || null }
       );
@@ -924,19 +1218,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
           amountPaidInINR: paidAmountInINR,
           paymentId,
           registrationReference: finalReference,
+          whatsappConfirmationUrl,
         });
 
+        const idempotencyKey = `cbm-reg-confirm-${paymentId}`;
         const emailRes = await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${resendApiKey}`,
-            'Idempotency-Key': `cbm-reg-confirm-${paymentId}`,
+            'Idempotency-Key': idempotencyKey,
           },
           body: JSON.stringify({
             from: resendFromEmail,
             to: [recipientEmail],
-            reply_to: 'office@cbmacademy.in',
+            reply_to: CBM_ACADEMY_EMAIL,
             subject: emailPayload.subject,
             html: emailPayload.html,
             text: emailPayload.text,
@@ -967,6 +1263,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
               recipientEmail,
               paymentId,
               registrationReference: finalReference,
+              idempotencyKey,
             }
           );
 
@@ -975,7 +1272,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
             if (matchedRegRow?.id) {
               try {
                 await fetch(
-                  `${supabaseUrl}/rest/v1/webinar_registrations?id=eq.${encodeURIComponent(String(matchedRegRow.id))}`,
+                  `${supabaseUrl}/rest/v1/webinar_registrations?id=eq.${encodeURIComponent(String(matchedRegRow.id))}&confirmation_email_sent_at=is.null`,
                   {
                     method: 'PATCH',
                     headers: sbHeaders,
@@ -985,9 +1282,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
                   }
                 );
               } catch (markErr: any) {
-                console.error(
-                  '[verify-razorpay-payment] Failed to record confirmation_email_sent_at in webinar_registrations:',
-                  markErr?.message || markErr
+                console.warn(
+                  '[verify-razorpay-payment] Could not persist confirmation_email_sent_at on webinar_registrations:',
+                  markErr?.message
                 );
               }
             }
@@ -1010,9 +1307,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
                   }
                 );
               } catch (markSubErr: any) {
-                console.error(
-                  '[verify-razorpay-payment] Failed to record confirmation_email_sent_at in website_submissions:',
-                  markSubErr?.message || markSubErr
+                console.warn(
+                  '[verify-razorpay-payment] Could not persist confirmation_email_sent_at on website_submissions:',
+                  markSubErr?.message
                 );
               }
             }
@@ -1057,6 +1354,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ...(dynamicWebinar.duration ? { duration: dynamicWebinar.duration } : {}),
       meetingUrl: dynamicWebinar.meetingUrl,
       whatsappGroupUrl: dynamicWebinar.whatsappGroupUrl,
+      whatsappConfirmationUrl,
+      whatsappSupportNumber: CBM_WHATSAPP_DISPLAY,
       emailConfirmationSent,
       ...(emailConfirmationId ? { emailConfirmationId } : {}),
       ...(emailConfirmationDuplicatePrevented

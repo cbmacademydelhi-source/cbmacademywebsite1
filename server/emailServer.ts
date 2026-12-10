@@ -13,9 +13,15 @@ export interface WebinarEmailDetails {
   webinarDescription?: string;
   host?: string;
   venue?: string;
+  classroomAddress?: string;
+  weeklySchedule?: string;
+  syllabusModules?: string[];
+  learningOutcomes?: string[];
+  instructions?: string;
   date?: string;
   time?: string;
   duration?: string;
+  durationMinutes?: number;
   startDatetime?: string | null;
   registrationType: 'free' | 'paid';
   amount: number;
@@ -28,6 +34,10 @@ export interface WebinarEmailDetails {
 export type ReminderType = '24h_before' | '1h_before' | '15m_before' | 'post_webinar_followup';
 
 const CBM_WHATSAPP_NUMBER = '919211583150';
+const CBM_WHATSAPP_DISPLAY = '+91 92115 83150';
+const CBM_ACADEMY_EMAIL = 'office@cbmacademy.in';
+const CBM_ACADEMY_ADDRESS =
+  'E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025';
 
 function getResendApiKey(): string {
   return (process.env.RESEND_API_KEY || '').trim();
@@ -262,25 +272,140 @@ export async function sendWhatsAppNotification(
 const CONFIRMATION_EMAIL_SUBJECT = 'Registration Confirmed | CBM Academy';
 const sentConfirmationPaymentIds = new Set<string>();
 
+const EXPLORE_OR_SYLLABUS_HEADING_RE =
+  /^(?:what\s+you(?:'|’)?ll\s+explore|what\s+you\s+will\s+explore|topics?\s+(?:you(?:'|’)?ll|you\s+will)\s+explore|course\s+syllabus(?:\s*(?:&|and)\s*modules?)?|syllabus|course\s+modules?|modules?(?:\s+covered)?|curriculum)\s*:?\s*$/i;
+const TAKEAWAYS_HEADING_RE =
+  /^(?:key\s+takeaways?|what\s+you(?:'|’)?ll\s+learn|what\s+you\s+will\s+learn|learning\s+outcomes?)\s*:?\s*$/i;
+const SCHEDULE_HEADING_RE =
+  /^(?:weekly\s+class\s+schedule|weekly\s+schedule|class\s+schedule|batch\s+schedule|schedule)\s*:?\s*$/i;
+const INSTRUCTIONS_HEADING_RE =
+  /^(?:important\s+instructions?(?:\s+for\s+students?)?|joining\s+instructions?|student\s+instructions?|instructions?)\s*:?\s*$/i;
+
+function stripListPrefix(line: string): string {
+  return line
+    .trim()
+    .replace(/^(?:[-•*–—]|(?:\d+[.)]))\s+/, '')
+    .trim();
+}
+
+function formatIsoDateClean(rawDate: string): string {
+  const trimmed = rawDate.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const dt = new Date(`${trimmed}T00:00:00+05:30`);
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toLocaleDateString('en-IN', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'Asia/Kolkata',
+      });
+    }
+  }
+  return trimmed;
+}
+
+function format24hTimeClean(rawTime: string): string {
+  const trimmed = rawTime.trim();
+  if (!trimmed) return '';
+  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(trimmed);
+  if (match) {
+    const h24 = Number(match[1]);
+    const mins = match[2];
+    if (h24 >= 0 && h24 <= 23) {
+      const period = h24 >= 12 ? 'PM' : 'AM';
+      const h12 = h24 % 12 || 12;
+      return `${h12}:${mins} ${period} IST`;
+    }
+  }
+  return /\b(IST|UTC|GMT)\b/i.test(trimmed) ? trimmed : `${trimmed} IST`;
+}
+
+function formatDurationClean(durationMinutes?: number, durationStr?: string): string {
+  const mins = typeof durationMinutes === 'number' ? durationMinutes : Number(durationMinutes);
+  if (Number.isFinite(mins) && mins > 0) {
+    if (mins >= 60 && mins % 30 === 0) {
+      const hours = mins / 60;
+      const hrsLabel = hours === 1 ? '1 Hour' : `${hours} Hours`;
+      return `${mins} mins (${hrsLabel})`;
+    }
+    return `${mins} mins`;
+  }
+  return (durationStr || '').trim();
+}
+
+function parseStructuredCourseDescription(rawDescription?: string) {
+  const raw = (rawDescription || '').replace(/\r\n/g, '\n');
+  const introLines: string[] = [];
+  const modules: string[] = [];
+  const outcomes: string[] = [];
+  const scheduleLines: string[] = [];
+  const instructionLines: string[] = [];
+
+  let section: 'intro' | 'modules' | 'outcomes' | 'schedule' | 'instructions' = 'intro';
+  for (const rawLine of raw.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (EXPLORE_OR_SYLLABUS_HEADING_RE.test(trimmed)) {
+      section = 'modules';
+      continue;
+    }
+    if (TAKEAWAYS_HEADING_RE.test(trimmed)) {
+      section = 'outcomes';
+      continue;
+    }
+    if (SCHEDULE_HEADING_RE.test(trimmed)) {
+      section = 'schedule';
+      continue;
+    }
+    if (INSTRUCTIONS_HEADING_RE.test(trimmed)) {
+      section = 'instructions';
+      continue;
+    }
+
+    if (section === 'intro') {
+      introLines.push(rawLine);
+    } else if (section === 'modules') {
+      const cleaned = stripListPrefix(trimmed);
+      if (cleaned) modules.push(cleaned);
+    } else if (section === 'outcomes') {
+      const cleaned = stripListPrefix(trimmed);
+      if (cleaned) outcomes.push(cleaned);
+    } else if (section === 'schedule') {
+      if (trimmed) scheduleLines.push(trimmed);
+    } else if (section === 'instructions') {
+      if (trimmed) instructionLines.push(trimmed);
+    }
+  }
+
+  return {
+    courseDetails: introLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+    modules,
+    outcomes,
+    weeklySchedule: scheduleLines.join('\n').trim(),
+    instructions: instructionLines.join('\n').trim(),
+  };
+}
+
 /**
- * Dispatch Branded CBM Academy Registration Confirmation Email via Resend
+ * Dispatch Branded CBM Academy Complete Course & Registration Confirmation Email via Resend
  */
 export async function sendWebinarConfirmationEmail(
-  details: WebinarEmailDetails
+  details: WebinarEmailDetails,
+  options?: { forceResend?: boolean }
 ): Promise<{ success: boolean; messageId?: string; message: string }> {
   const cleanRecipientEmail = (details.recipientEmail || '').trim().toLowerCase();
   const cleanStudentName = (details.recipientName || '').trim();
   const cleanTitle = (details.webinarTitle || '').trim();
   const cleanHost = (details.host || '').trim();
-  const cleanVenue = (details.venue || '').trim();
+  const cleanClassroomAddress = (details.classroomAddress || details.venue || '').trim();
   const cleanPaymentId = (details.paymentId || '').trim();
-  const cleanDescription = (details.webinarDescription || '').trim();
   const isPaid = details.registrationType === 'paid';
   const refCode =
     (details.registrationReference || '').trim() ||
     `CBM-WEB-${Date.now().toString(36).toUpperCase()}`;
 
-  if (cleanPaymentId && sentConfirmationPaymentIds.has(cleanPaymentId)) {
+  if (!options?.forceResend && cleanPaymentId && sentConfirmationPaymentIds.has(cleanPaymentId)) {
     console.log(
       `[Email] Skipping duplicate registration confirmation email for payment ${cleanPaymentId}`
     );
@@ -291,37 +416,59 @@ export async function sendWebinarConfirmationEmail(
     };
   }
 
-  let sessionDate = (details.date || '').trim();
-  let sessionTime = (details.time || '').trim();
-  if ((!sessionDate || !sessionTime) && details.startDatetime) {
+  const parsedDesc = parseStructuredCourseDescription(details.webinarDescription);
+  const courseDetails = parsedDesc.courseDetails;
+  const syllabusModules =
+    Array.isArray(details.syllabusModules) && details.syllabusModules.length > 0
+      ? details.syllabusModules.map((s) => stripListPrefix(s)).filter(Boolean)
+      : parsedDesc.modules;
+  const learningOutcomes =
+    Array.isArray(details.learningOutcomes) && details.learningOutcomes.length > 0
+      ? details.learningOutcomes.map((s) => stripListPrefix(s)).filter(Boolean)
+      : parsedDesc.outcomes;
+  const weeklySchedule = (details.weeklySchedule || '').trim() || parsedDesc.weeklySchedule;
+  const customInstructions = (details.instructions || '').trim() || parsedDesc.instructions;
+
+  let sessionDate = '';
+  let sessionTime = '';
+  if (details.startDatetime) {
     const startDt = new Date(details.startDatetime);
     if (!Number.isNaN(startDt.getTime())) {
-      if (!sessionDate) {
-        sessionDate = startDt.toLocaleDateString('en-IN', {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
+      sessionDate = startDt.toLocaleDateString('en-IN', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'Asia/Kolkata',
+      });
+      sessionTime =
+        startDt.toLocaleTimeString('en-IN', {
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
           timeZone: 'Asia/Kolkata',
-        });
-      }
-      if (!sessionTime) {
-        sessionTime =
-          startDt.toLocaleTimeString('en-IN', {
-            hour: 'numeric',
-            minute: '2-digit',
-            hour12: true,
-            timeZone: 'Asia/Kolkata',
-          }) + ' IST';
-      }
+        }) + ' IST';
     }
   }
-  if (sessionTime && !/\b(IST|UTC|GMT)\b/i.test(sessionTime)) {
-    sessionTime = `${sessionTime} IST`;
+  if (!sessionDate) {
+    sessionDate = formatIsoDateClean(details.date || '');
   }
-  const sessionDuration = (details.duration || '').trim();
+  if (!sessionTime) {
+    sessionTime = format24hTimeClean(details.time || '');
+  }
+
+  const sessionDuration = formatDurationClean(details.durationMinutes, details.duration);
   const safeMeetingUrl = safeHttpUrl(details.meetingUrl);
   const safeWhatsappGroupUrl = safeHttpUrl(details.whatsappGroupUrl);
+  const whatsappSupportUrl = buildWhatsAppConfirmationUrl(
+    {
+      ...details,
+      date: sessionDate || details.date,
+      time: sessionTime || details.time,
+      registrationReference: refCode,
+    },
+    'academy'
+  );
   const amountFormatted =
     isPaid && Number.isFinite(Number(details.amount)) && Number(details.amount) > 0
       ? formatInr(details.amount)
@@ -331,8 +478,14 @@ export async function sendWebinarConfirmationEmail(
 
   const subject = CONFIRMATION_EMAIL_SUBJECT;
   const safeSubject = escapeHtml(subject);
-  const safeDescriptionHtml = cleanDescription
-    ? escapeHtml(cleanDescription).replace(/\r?\n/g, '<br />')
+  const courseDetailsHtml = courseDetails
+    ? escapeHtml(courseDetails).replace(/\r?\n/g, '<br />')
+    : '';
+  const weeklyScheduleHtml = weeklySchedule
+    ? escapeHtml(weeklySchedule).replace(/\r?\n/g, '<br />')
+    : '';
+  const customInstructionsHtml = customInstructions
+    ? escapeHtml(customInstructions).replace(/\r?\n/g, '<br />')
     : '';
 
   const detailRows: Array<{ label: string; valueHtml: string; valueText: string }> = [];
@@ -351,37 +504,44 @@ export async function sendWebinarConfirmationEmail(
   });
   if (cleanTitle) {
     detailRows.push({
-      label: 'Course / Webinar',
+      label: 'Course / Masterclass',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(cleanTitle)}</span>`,
       valueText: cleanTitle,
     });
   }
+  if (sessionDuration) {
+    detailRows.push({
+      label: 'Course Duration',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(sessionDuration)}</span>`,
+      valueText: sessionDuration,
+    });
+  }
   if (sessionDate) {
     detailRows.push({
-      label: 'Date',
+      label: 'Class Date',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(sessionDate)}</span>`,
       valueText: sessionDate,
     });
   }
   if (sessionTime) {
     detailRows.push({
-      label: 'Start Time',
+      label: 'Class Timing',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(sessionTime)}</span>`,
       valueText: sessionTime,
     });
   }
-  if (sessionDuration) {
+  if (weeklySchedule) {
     detailRows.push({
-      label: 'Duration',
-      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(sessionDuration)}</span>`,
-      valueText: sessionDuration,
+      label: 'Weekly Class Schedule',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${weeklyScheduleHtml}</span>`,
+      valueText: weeklySchedule,
     });
   }
-  if (cleanVenue) {
+  if (cleanClassroomAddress) {
     detailRows.push({
-      label: 'Venue',
-      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(cleanVenue)}</span>`,
-      valueText: cleanVenue,
+      label: 'Offline Classroom Address',
+      valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(cleanClassroomAddress)}</span>`,
+      valueText: cleanClassroomAddress,
     });
   }
   if (safeMeetingUrl) {
@@ -393,7 +553,7 @@ export async function sendWebinarConfirmationEmail(
   }
   if (cleanHost) {
     detailRows.push({
-      label: 'Host',
+      label: 'Instructor / Host',
       valueHtml: `<span style="color:#072B57;font-weight:700;">${escapeHtml(cleanHost)}</span>`,
       valueText: cleanHost,
     });
@@ -401,8 +561,8 @@ export async function sendWebinarConfirmationEmail(
   if (amountFormatted) {
     detailRows.push({
       label: 'Amount Paid',
-      valueHtml: `<span style="color:#072B57;font-weight:800;">${isPaid ? `${escapeHtml(amountFormatted)} (Paid)` : 'FREE'}</span>`,
-      valueText: isPaid ? `${amountFormatted} (Paid)` : 'FREE',
+      valueHtml: `<span style="color:#072B57;font-weight:800;">${isPaid ? `${escapeHtml(amountFormatted)} (Verified)` : 'FREE'}</span>`,
+      valueText: isPaid ? `${amountFormatted} (Verified)` : 'FREE',
     });
   }
   if (isPaid && cleanPaymentId) {
@@ -446,6 +606,8 @@ export async function sendWebinarConfirmationEmail(
     introParts.push('Your registration is officially confirmed.');
   }
 
+  const hasSyllabusSection = syllabusModules.length > 0 || learningOutcomes.length > 0;
+
   const joiningBulletsHtml: string[] = [
     'Please arrive or join at least <strong>10 minutes prior</strong> to the scheduled start time.',
     `Keep your Registration Reference ID (<strong>${escapeHtml(refCode)}</strong>)${isPaid && cleanPaymentId ? ` and Razorpay Payment ID (<strong>${escapeHtml(cleanPaymentId)}</strong>)` : ''} saved for your records.`,
@@ -455,13 +617,13 @@ export async function sendWebinarConfirmationEmail(
       'Use the <strong>Join Live Session</strong> button or Online Meeting Link above with a stable internet connection to enter on time.'
     );
   }
-  if (cleanVenue) {
+  if (cleanClassroomAddress) {
     joiningBulletsHtml.push(
-      `Please report to the venue address listed above (<strong>${escapeHtml(cleanVenue)}</strong>) with this confirmation email ready.`
+      `Please report to the classroom address listed above (<strong>${escapeHtml(cleanClassroomAddress)}</strong>) with this confirmation email ready.`
     );
   }
   joiningBulletsHtml.push(
-    'For any assistance, contact <a href="mailto:office@cbmacademy.in" style="color:#072B57; font-weight:600;">office@cbmacademy.in</a> or WhatsApp <strong>+91 92115 83150</strong>.'
+    `For joining assistance, schedule queries, or support, message us on WhatsApp at <a href="${escapeHtml(whatsappSupportUrl)}" target="_blank" rel="noopener noreferrer" style="color:#15803D; font-weight:700; text-decoration:underline;">${CBM_WHATSAPP_DISPLAY}</a> or email <a href="mailto:${CBM_ACADEMY_EMAIL}" style="color:#072B57; font-weight:600;">${CBM_ACADEMY_EMAIL}</a>.`
   );
 
   const htmlBody = `<!DOCTYPE html>
@@ -472,14 +634,14 @@ export async function sendWebinarConfirmationEmail(
   <title>${safeSubject}</title>
 </head>
 <body style="margin:0; padding:24px 12px; background-color:#F1F5F9; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color:#0F172A;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px; margin:0 auto; background-color:#FFFFFF; border-radius:14px; border:1px solid #E2E8F0; overflow:hidden; box-shadow:0 4px 16px rgba(7, 43, 87, 0.06);">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:640px; margin:0 auto; background-color:#FFFFFF; border-radius:14px; border:1px solid #E2E8F0; overflow:hidden; box-shadow:0 4px 16px rgba(7, 43, 87, 0.06);">
     <tr>
       <td style="background-color:#072B57; padding:30px 28px; text-align:center;">
         <p style="margin:0 0 8px; color:#FED7AA; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:1.4px;">
           CBM Academy &bull; New Delhi
         </p>
         <h1 style="margin:0 0 10px; color:#FFFFFF; font-size:24px; font-weight:800; letter-spacing:-0.4px; line-height:1.25;">
-          Registration Successful!
+          Registration Confirmed!
         </h1>
         <span style="display:inline-block; padding:5px 14px; border-radius:999px; background-color:#10B981; color:#FFFFFF; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:0.6px;">
           ${isPaid ? 'Payment Verified &bull; Seat Confirmed' : 'Seat Confirmed &bull; Free Access'}
@@ -492,7 +654,7 @@ export async function sendWebinarConfirmationEmail(
           ${cleanStudentName ? `Dear <strong>${escapeHtml(cleanStudentName)}</strong>,` : 'Hello,'}
         </p>
         <p style="margin:0 0 20px; font-size:14px; color:#475569; line-height:1.65;">
-          ${introParts.join(' ')}
+          ${introParts.join(' ')} Below are your complete course, schedule, and support details.
         </p>
         ${
           cleanTitle
@@ -500,12 +662,13 @@ export async function sendWebinarConfirmationEmail(
           <tr>
             <td style="padding:16px 18px;">
               <p style="margin:0 0 4px; font-size:11px; font-weight:800; color:#EA580C; text-transform:uppercase; letter-spacing:0.8px;">
-                Selected Course / Webinar
+                Selected Course / Masterclass
               </p>
               <h2 style="margin:0; font-size:18px; font-weight:800; color:#072B57; line-height:1.35;">
                 ${escapeHtml(cleanTitle)}
               </h2>
-              ${cleanHost ? `<p style="margin:6px 0 0; font-size:12px; color:#64748B;">Host: <strong style="color:#072B57;">${escapeHtml(cleanHost)}</strong></p>` : ''}
+              ${cleanHost ? `<p style="margin:6px 0 0; font-size:12px; color:#64748B;">Instructor / Host: <strong style="color:#072B57;">${escapeHtml(cleanHost)}</strong></p>` : ''}
+              ${courseDetailsHtml ? `<p style="margin:10px 0 0; font-size:13px; color:#334155; line-height:1.6;">${courseDetailsHtml}</p>` : ''}
             </td>
           </tr>
         </table>`
@@ -515,7 +678,7 @@ export async function sendWebinarConfirmationEmail(
           <tr>
             <td style="padding:14px 18px 6px;">
               <p style="margin:0; font-size:11px; font-weight:800; color:#64748B; text-transform:uppercase; letter-spacing:0.8px;">
-                Registration &amp; Payment Details
+                Enrollment, Schedule &amp; Payment Summary
               </p>
             </td>
           </tr>
@@ -528,18 +691,26 @@ export async function sendWebinarConfirmationEmail(
           </tr>
         </table>
         ${
-          safeMeetingUrl || safeWhatsappGroupUrl
-            ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;">
+          hasSyllabusSection
+            ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; margin-bottom:22px;">
           <tr>
-            <td align="center">
+            <td style="padding:16px 18px;">
+              <p style="margin:0 0 10px; font-size:12px; font-weight:800; color:#072B57; text-transform:uppercase; letter-spacing:0.7px;">
+                Course Syllabus &amp; Modules
+              </p>
               ${
-                safeMeetingUrl
-                  ? `<a href="${escapeHtml(safeMeetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 22px; margin:4px; background-color:#FF6B00; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">Join Live Session</a>`
+                syllabusModules.length > 0
+                  ? `<ol style="margin:0${learningOutcomes.length > 0 ? ' 0 14px' : ''}; padding-left:20px; font-size:13px; color:#334155; line-height:1.65;">
+                ${syllabusModules.map((item) => `<li style="margin-bottom:4px;">${escapeHtml(item)}</li>`).join('\n                ')}
+              </ol>`
                   : ''
               }
               ${
-                safeWhatsappGroupUrl
-                  ? `<a href="${escapeHtml(safeWhatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 22px; margin:4px; background-color:#16A34A; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">Join WhatsApp Group</a>`
+                learningOutcomes.length > 0
+                  ? `<p style="margin:0 0 6px; font-size:11px; font-weight:800; color:#EA580C; text-transform:uppercase; letter-spacing:0.6px;">Key Learning Outcomes</p>
+              <ul style="margin:0; padding-left:18px; font-size:13px; color:#334155; line-height:1.65;">
+                ${learningOutcomes.map((item) => `<li style="margin-bottom:4px;">${escapeHtml(item)}</li>`).join('\n                ')}
+              </ul>`
                   : ''
               }
             </td>
@@ -547,16 +718,44 @@ export async function sendWebinarConfirmationEmail(
         </table>`
             : ''
         }
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:22px;">
+          <tr>
+            <td align="center">
+              ${
+                safeMeetingUrl
+                  ? `<a href="${escapeHtml(safeMeetingUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 20px; margin:4px; background-color:#FF6B00; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">Join Live Session</a>`
+                  : ''
+              }
+              ${
+                safeWhatsappGroupUrl
+                  ? `<a href="${escapeHtml(safeWhatsappGroupUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 20px; margin:4px; background-color:#15803D; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">Join WhatsApp Group</a>`
+                  : ''
+              }
+              <a href="${escapeHtml(whatsappSupportUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block; padding:12px 20px; margin:4px; background-color:#16A34A; color:#FFFFFF; font-size:13px; font-weight:700; text-decoration:none; border-radius:8px;">WhatsApp Support (${CBM_WHATSAPP_DISPLAY})</a>
+            </td>
+          </tr>
+        </table>
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#FFFBEB; border:1px solid #FDE68A; border-left:4px solid #FF6B00; border-radius:8px; margin-bottom:22px;">
           <tr>
             <td style="padding:16px 18px;">
               <p style="margin:0 0 8px; font-size:13px; font-weight:800; color:#072B57; text-transform:uppercase; letter-spacing:0.5px;">
-                Important Joining Instructions &amp; Details
+                Important Instructions for Students
               </p>
-              ${safeDescriptionHtml ? `<p style="margin:0 0 10px; font-size:12.5px; color:#334155; line-height:1.55;">${safeDescriptionHtml}</p>` : ''}
+              ${customInstructionsHtml ? `<p style="margin:0 0 10px; font-size:12.5px; color:#334155; line-height:1.55;">${customInstructionsHtml}</p>` : ''}
               <ul style="margin:0; padding-left:18px; font-size:12.5px; color:#475569; line-height:1.65;">
                 ${joiningBulletsHtml.map((item) => `<li>${item}</li>`).join('\n                ')}
               </ul>
+            </td>
+          </tr>
+        </table>
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:10px; margin-bottom:22px;">
+          <tr>
+            <td style="padding:14px 18px;">
+              <p style="margin:0 0 6px; font-size:11px; font-weight:800; color:#072B57; text-transform:uppercase; letter-spacing:0.7px;">CBM Academy Contact &amp; Student Support</p>
+              <p style="margin:0 0 4px; font-size:12.5px; color:#334155;"><strong>WhatsApp Support:</strong> <a href="${escapeHtml(whatsappSupportUrl)}" target="_blank" rel="noopener noreferrer" style="color:#15803D; font-weight:700; text-decoration:none;">${CBM_WHATSAPP_DISPLAY}</a></p>
+              <p style="margin:0 0 4px; font-size:12.5px; color:#334155;"><strong>Email:</strong> <a href="mailto:${CBM_ACADEMY_EMAIL}" style="color:#072B57; font-weight:600; text-decoration:none;">${CBM_ACADEMY_EMAIL}</a></p>
+              <p style="margin:0 0 4px; font-size:12.5px; color:#334155;"><strong>Campus Address:</strong> ${CBM_ACADEMY_ADDRESS}</p>
+              <p style="margin:0; font-size:12px; color:#64748B;"><strong>Support Hours:</strong> Monday to Saturday, 11:00 AM – 6:00 PM IST</p>
             </td>
           </tr>
         </table>
@@ -573,7 +772,7 @@ export async function sendWebinarConfirmationEmail(
     <tr>
       <td style="background-color:#F8FAFC; padding:18px 24px; text-align:center; font-size:12px; color:#64748B; border-top:1px solid #E2E8F0;">
         <p style="margin:0 0 4px; color:#072B57; font-weight:700;">CBM Academy Digital Marketing Institute</p>
-        <p style="margin:0;">E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025 &bull; office@cbmacademy.in &bull; +91 92115 83150</p>
+        <p style="margin:0;">${CBM_ACADEMY_ADDRESS} &bull; ${CBM_ACADEMY_EMAIL} &bull; ${CBM_WHATSAPP_DISPLAY}</p>
       </td>
     </tr>
   </table>
@@ -598,30 +797,51 @@ export async function sendWebinarConfirmationEmail(
     ]
       .filter(Boolean)
       .join(' '),
+    ...(courseDetails ? [``, `COURSE / MASTERCLASS DETAILS`, courseDetails] : []),
     ``,
-    `REGISTRATION & PAYMENT DETAILS`,
+    `ENROLLMENT, SCHEDULE & PAYMENT SUMMARY`,
     ...detailRows.map((row) => `- ${row.label}: ${row.valueText}`),
     ...(safeWhatsappGroupUrl ? [`- WhatsApp Group: ${safeWhatsappGroupUrl}`] : []),
+    ...(hasSyllabusSection
+      ? [
+          ``,
+          `COURSE SYLLABUS & MODULES`,
+          ...syllabusModules.map((item, idx) => `${idx + 1}. ${item}`),
+          ...(learningOutcomes.length > 0
+            ? [
+                ...(syllabusModules.length > 0 ? [``] : []),
+                `Key Learning Outcomes:`,
+                ...learningOutcomes.map((item) => `- ${item}`),
+              ]
+            : []),
+        ]
+      : []),
     ``,
-    `IMPORTANT JOINING INSTRUCTIONS & DETAILS`,
-    ...(cleanDescription ? [cleanDescription, ``] : []),
+    `IMPORTANT INSTRUCTIONS FOR STUDENTS`,
+    ...(customInstructions ? [customInstructions, ``] : []),
     `- Please arrive or join at least 10 minutes prior to the scheduled start time.`,
     `- Keep your Registration Reference ID (${refCode})${isPaid && cleanPaymentId ? ` and Razorpay Payment ID (${cleanPaymentId})` : ''} saved for your records.`,
     ...(safeMeetingUrl
       ? [`- Use your Online Meeting Link above with a stable internet connection to enter on time.`]
       : []),
-    ...(cleanVenue
-      ? [`- Please report to the venue address (${cleanVenue}) with this confirmation email ready.`]
+    ...(cleanClassroomAddress
+      ? [
+          `- Please report to the classroom address (${cleanClassroomAddress}) with this confirmation email ready.`,
+        ]
       : []),
-    `- For assistance, contact office@cbmacademy.in or WhatsApp +91 92115 83150.`,
+    `- For support, message us on WhatsApp (${CBM_WHATSAPP_DISPLAY}): ${whatsappSupportUrl}`,
+    ``,
+    `CBM ACADEMY CONTACT DETAILS`,
+    `- WhatsApp Support: ${CBM_WHATSAPP_DISPLAY} (${whatsappSupportUrl})`,
+    `- Email: ${CBM_ACADEMY_EMAIL}`,
+    `- Address: ${CBM_ACADEMY_ADDRESS}`,
+    `- Support Hours: Monday to Saturday, 11:00 AM – 6:00 PM IST`,
     ``,
     `Thank you for choosing CBM Academy. We look forward to welcoming you${cleanTitle ? ` to "${cleanTitle}"` : ''}!`,
     ``,
     `Warm regards,`,
     `Team CBM Academy`,
     `CBM Academy Digital Marketing Institute, New Delhi`,
-    `E-111, Hari Kothi, Abul Fazal Enclave, Okhla, New Delhi 110025`,
-    `office@cbmacademy.in | +91 92115 83150`,
   ].join('\n');
 
   if (!cleanRecipientEmail) {
@@ -657,7 +877,7 @@ export async function sendWebinarConfirmationEmail(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${resendApiKey}`,
     };
-    if (cleanPaymentId) {
+    if (cleanPaymentId && !options?.forceResend) {
       headers['Idempotency-Key'] = `cbm-reg-confirm-${cleanPaymentId}`;
     }
 
@@ -667,7 +887,7 @@ export async function sendWebinarConfirmationEmail(
       body: JSON.stringify({
         from: resendFromEmail,
         to: [cleanRecipientEmail],
-        reply_to: 'office@cbmacademy.in',
+        reply_to: CBM_ACADEMY_EMAIL,
         subject,
         html: htmlBody,
         text: plainTextBody,
