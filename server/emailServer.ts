@@ -26,6 +26,7 @@ export interface WebinarEmailDetails {
   registrationType: 'free' | 'paid';
   amount: number;
   paymentId?: string;
+  registrationId?: string;
   registrationReference: string;
   meetingUrl?: string;
   whatsappGroupUrl?: string;
@@ -270,7 +271,7 @@ export async function sendWhatsAppNotification(
 }
 
 const CONFIRMATION_EMAIL_SUBJECT = 'Registration Confirmed | CBM Academy';
-const sentConfirmationPaymentIds = new Set<string>();
+const sentConfirmationKeys = new Set<string>();
 const EMAIL_FORMAT_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function sleepMs(ms: number): Promise<void> {
@@ -413,20 +414,33 @@ export async function sendWebinarConfirmationEmail(
   const cleanHost = (details.host || '').trim();
   const cleanClassroomAddress = (details.classroomAddress || details.venue || '').trim();
   const cleanPaymentId = (details.paymentId || '').trim();
+  const cleanRegistrationId = (details.registrationId || '').trim();
   const isPaid = details.registrationType === 'paid';
   const refCode =
     (details.registrationReference || '').trim() ||
     `CBM-WEB-${Date.now().toString(36).toUpperCase()}`;
 
-  if (!options?.forceResend && cleanPaymentId && sentConfirmationPaymentIds.has(cleanPaymentId)) {
+  const dedupeKey = isPaid
+    ? cleanPaymentId
+      ? `payment:${cleanPaymentId}`
+      : ''
+    : cleanRegistrationId
+    ? `free-reg:${cleanRegistrationId}`
+    : refCode
+    ? `free-ref:${refCode}`
+    : '';
+
+  if (!options?.forceResend && dedupeKey && sentConfirmationKeys.has(dedupeKey)) {
     console.log(
-      `[Email] Skipping duplicate registration confirmation email for payment ${cleanPaymentId}`
+      `[Email] Skipping duplicate registration confirmation email for ${dedupeKey}`
     );
     return {
       success: true,
       status: 'duplicate_prevented',
-      messageId: cleanPaymentId,
-      message: 'Confirmation email already sent for this payment',
+      messageId: cleanPaymentId || cleanRegistrationId || refCode,
+      message: isPaid
+        ? 'Confirmation email already sent for this payment'
+        : 'Confirmation email already sent for this registration',
     };
   }
 
@@ -487,7 +501,7 @@ export async function sendWebinarConfirmationEmail(
     isPaid && Number.isFinite(Number(details.amount)) && Number(details.amount) > 0
       ? formatInr(details.amount)
       : !isPaid
-      ? 'FREE'
+      ? '₹0 (Free Registration)'
       : '';
 
   const subject = CONFIRMATION_EMAIL_SUBJECT;
@@ -575,8 +589,10 @@ export async function sendWebinarConfirmationEmail(
   if (amountFormatted) {
     detailRows.push({
       label: 'Amount Paid',
-      valueHtml: `<span style="color:#072B57;font-weight:800;">${isPaid ? `${escapeHtml(amountFormatted)} (Verified)` : 'FREE'}</span>`,
-      valueText: isPaid ? `${amountFormatted} (Verified)` : 'FREE',
+      valueHtml: isPaid
+        ? `<span style="color:#072B57;font-weight:800;">${escapeHtml(amountFormatted)} (Verified)</span>`
+        : `<span style="color:#059669;font-weight:800;">&#8377;0 (Free Registration)</span>`,
+      valueText: isPaid ? `${amountFormatted} (Verified)` : '₹0 (Free Registration)',
     });
   }
   if (isPaid && cleanPaymentId) {
@@ -658,7 +674,7 @@ export async function sendWebinarConfirmationEmail(
           Registration Confirmed!
         </h1>
         <span style="display:inline-block; padding:5px 14px; border-radius:999px; background-color:#10B981; color:#FFFFFF; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:0.6px;">
-          ${isPaid ? 'Payment Verified &bull; Seat Confirmed' : 'Seat Confirmed &bull; Free Access'}
+          ${isPaid ? 'Payment Verified &bull; Seat Confirmed' : 'Seat Confirmed &bull; Free Registration'}
         </span>
       </td>
     </tr>
@@ -898,8 +914,17 @@ export async function sendWebinarConfirmationEmail(
     'Content-Type': 'application/json',
     Authorization: `Bearer ${resendApiKey}`,
   };
-  if (cleanPaymentId && !options?.forceResend) {
-    headers['Idempotency-Key'] = `cbm-reg-confirm-${cleanPaymentId}`;
+  if (!options?.forceResend) {
+    if (isPaid && cleanPaymentId) {
+      headers['Idempotency-Key'] = `cbm-reg-confirm-${cleanPaymentId}`;
+    } else if (!isPaid && (cleanRegistrationId || refCode)) {
+      const safeToken = (cleanRegistrationId || refCode)
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64);
+      if (safeToken) {
+        headers['Idempotency-Key'] = `cbm-free-reg-confirm-${safeToken}`;
+      }
+    }
   }
 
   const maxAttempts = 3;
@@ -940,8 +965,8 @@ export async function sendWebinarConfirmationEmail(
         typeof resendData?.id === 'string' && resendData.id.trim() ? resendData.id.trim() : null;
 
       if (resendRes.ok && messageId) {
-        if (cleanPaymentId) {
-          sentConfirmationPaymentIds.add(cleanPaymentId);
+        if (dedupeKey) {
+          sentConfirmationKeys.add(dedupeKey);
         }
         console.log(
           `[Email] Resend delivery accepted for ${cleanRecipientEmail} (ID: ${messageId}, attempts: ${attempt})`

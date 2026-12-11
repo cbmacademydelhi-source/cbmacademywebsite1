@@ -55,12 +55,16 @@ interface SubmittedRegistrationData {
   duration: string;
   paidAmount?: number;
   reference?: string;
+  registrationId?: string;
+  webinarId?: string;
+  isFree?: boolean;
   paymentId?: string;
   meetingUrl?: string | null;
   whatsappGroupUrl?: string | null;
   calendarUrl?: string | null;
   whatsappConfirmationUrl?: string | null;
   emailConfirmationSent?: boolean;
+  emailConfirmationError?: string | null;
   remindersScheduled?: boolean;
   postWebinarFollowupScheduled?: boolean;
   emailRemindersConsent?: boolean;
@@ -92,6 +96,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
   const [paymentStage, setPaymentStage] = useState<PaymentStage>('idle');
   const [isSuccess, setIsSuccess] = useState(false);
   const [submittedData, setSubmittedData] = useState<SubmittedRegistrationData | null>(null);
+  const [isRetryingEmail, setIsRetryingEmail] = useState(false);
+  const [emailRetryNotice, setEmailRetryNotice] = useState<string>('');
 
   // Reset form when modal opens or active webinar changes
   useEffect(() => {
@@ -107,6 +113,8 @@ export const WebinarRegisterModal: React.FC<WebinarRegisterModalProps> = ({
       setPaymentStage('idle');
       setIsSuccess(false);
       setSubmittedData(null);
+      setIsRetryingEmail(false);
+      setEmailRetryNotice('');
     }
   }, [isOpen, activeWebinar?.id]);
 
@@ -517,9 +525,15 @@ if (verifyError) {
     }
 
     // Fallback: Direct Supabase persistence only if server API could not save
+    let fallbackRegistrationId: string | undefined;
+    let fallbackReference: string | undefined;
+
     if (!savedSuccessfully && !submissionErrorMessage) {
+      fallbackRegistrationId = `reg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      fallbackReference = `CBM-WEB-2026-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
       try {
         const regRecord = {
+          id: fallbackRegistrationId,
           webinar_id: webinarId,
           webinar_title: webinarTitle,
           full_name: cleanFullName,
@@ -531,6 +545,7 @@ if (verifyError) {
           currency: 'INR',
           payment_status: 'not_required',
           registration_status: 'approved',
+          payment_reference: fallbackReference,
           email_reminders_consent: emailRemindersConsent,
           whatsapp_updates_consent: whatsappUpdatesConsent,
         };
@@ -552,6 +567,7 @@ if (verifyError) {
             course: webinarTitle,
             message: `[Webinar Registration] ${webinarTitle} - Date: ${webinarDate} ${webinarTime} (FREE)`,
             form_data: {
+              id: fallbackRegistrationId,
               full_name: cleanFullName,
               email: cleanEmail,
               phone: cleanPhone,
@@ -562,6 +578,10 @@ if (verifyError) {
               duration: webinarDuration,
               registration_type: 'free',
               amount: 0,
+              payment_status: 'not_required',
+              registration_status: 'approved',
+              payment_reference: fallbackReference,
+              reference: fallbackReference,
               email_reminders_consent: emailRemindersConsent,
               whatsapp_updates_consent: whatsappUpdatesConsent,
             },
@@ -577,7 +597,7 @@ if (verifyError) {
             full_name: cleanFullName,
             email: cleanEmail,
             phone: cleanPhone,
-            message: `[Webinar Registration]\nWebinar: ${webinarTitle}\nStatus: Approved (Free Access)`,
+            message: `[Webinar Registration]\nWebinar: ${webinarTitle}\nRef: ${fallbackReference}\nStatus: Approved (Free Access)`,
           },
         ]);
 
@@ -589,27 +609,93 @@ if (verifyError) {
       }
     }
 
+    // Mandatory Confirmation Email Trigger for Free Registrations:
+    // If registration was saved directly in Supabase OR server could not confirm Resend delivery,
+    // invoke the independent send-free-webinar-confirmation Supabase Edge Function.
+    let edgeFreeConfirm: any = null;
+    if (savedSuccessfully && !serverConfirmation?.emailConfirmationSent) {
+      try {
+        const { data: edgeData, error: edgeErr } = await supabase.functions.invoke(
+          'send-free-webinar-confirmation',
+          {
+            body: {
+              registrationId: serverConfirmation?.registrationId || fallbackRegistrationId,
+              registrationReference: serverConfirmation?.reference || fallbackReference,
+              webinarId,
+              webinarTitle,
+              fullName: cleanFullName,
+              email: cleanEmail,
+              phone: cleanPhone,
+              whatsappNumber: cleanPhone,
+              date: webinarDate,
+              time: webinarTime,
+              duration: webinarDuration,
+              emailRemindersConsent,
+              whatsappUpdatesConsent,
+            },
+          }
+        );
+        if (!edgeErr && edgeData) {
+          edgeFreeConfirm = edgeData;
+        } else if (edgeErr) {
+          console.error('[Free Registration] Edge confirmation email error:', edgeErr);
+        }
+      } catch (edgeInvokeErr) {
+        console.error('[Free Registration] Edge confirmation email invoke failed:', edgeInvokeErr);
+      }
+    }
+
     setIsSubmitting(false);
 
     if (savedSuccessfully) {
-      const refCode = serverConfirmation?.reference || serverConfirmation?.registrationId;
+      const confirmedRegId =
+        serverConfirmation?.registrationId ||
+        edgeFreeConfirm?.registrationId ||
+        fallbackRegistrationId;
+      const refCode =
+        serverConfirmation?.reference ||
+        edgeFreeConfirm?.reference ||
+        fallbackReference ||
+        confirmedRegId;
+      const confirmedEmailSent = Boolean(
+        serverConfirmation?.emailConfirmationSent || edgeFreeConfirm?.emailConfirmationSent
+      );
+      const confirmedEmailError = confirmedEmailSent
+        ? null
+        : edgeFreeConfirm?.emailError ||
+          serverConfirmation?.emailConfirmationError ||
+          'Confirmation email could not be delivered yet. You can safely retry below.';
+
       setSubmittedData({
         name: cleanFullName,
         email: cleanEmail,
         phone: cleanPhone,
-        webinarTitle,
-        date: serverConfirmation?.date || webinarDate,
-        time: serverConfirmation?.time || webinarTime,
-        duration: serverConfirmation?.duration || webinarDuration,
+        webinarId,
+        webinarTitle:
+          serverConfirmation?.webinarTitle || edgeFreeConfirm?.webinarTitle || webinarTitle,
+        date: serverConfirmation?.date || edgeFreeConfirm?.date || webinarDate,
+        time: serverConfirmation?.time || edgeFreeConfirm?.time || webinarTime,
+        duration: serverConfirmation?.duration || edgeFreeConfirm?.duration || webinarDuration,
+        registrationId: confirmedRegId,
         reference: refCode,
-        meetingUrl: serverConfirmation?.meetingUrl ?? activeWebinar?.meeting_url ?? null,
+        isFree: true,
+        meetingUrl:
+          serverConfirmation?.meetingUrl ??
+          edgeFreeConfirm?.meetingUrl ??
+          activeWebinar?.meeting_url ??
+          null,
         whatsappGroupUrl:
-          serverConfirmation?.whatsappGroupUrl ?? activeWebinar?.whatsapp_group_url ?? null,
+          serverConfirmation?.whatsappGroupUrl ??
+          edgeFreeConfirm?.whatsappGroupUrl ??
+          activeWebinar?.whatsapp_group_url ??
+          null,
         calendarUrl: serverConfirmation?.calendarUrl ?? null,
         whatsappConfirmationUrl:
           serverConfirmation?.whatsappConfirmationUrl ||
+          edgeFreeConfirm?.whatsappConfirmationUrl ||
           buildFallbackWhatsAppUrl({ name: cleanFullName, reference: refCode }),
-        emailConfirmationSent: Boolean(serverConfirmation?.emailConfirmationSent),
+        emailConfirmationSent: confirmedEmailSent,
+        emailConfirmationError: confirmedEmailError,
         remindersScheduled: serverConfirmation?.remindersScheduled ?? emailRemindersConsent,
         postWebinarFollowupScheduled:
           serverConfirmation?.postWebinarFollowupScheduled ?? emailRemindersConsent,
@@ -622,6 +708,87 @@ if (verifyError) {
         submissionErrorMessage ||
           'Failed to record your registration in the database. Please check your network connection and try again.'
       );
+    }
+  };
+
+  const handleRetryFreeConfirmationEmail = async () => {
+    if (!submittedData || !submittedData.isFree || isRetryingEmail) return;
+    setIsRetryingEmail(true);
+    setEmailRetryNotice('');
+    try {
+      let sent = false;
+      let errMsg = '';
+
+      // 1. Try server retry endpoint
+      try {
+        const res = await apiFetch('/api/webinars/retry-confirmation-email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            registrationId: submittedData.registrationId,
+            reference: submittedData.reference,
+            webinarId: submittedData.webinarId || webinarId,
+            webinarTitle: submittedData.webinarTitle,
+            fullName: submittedData.name,
+            email: submittedData.email,
+            phone: submittedData.phone,
+            date: submittedData.date,
+            time: submittedData.time,
+            duration: submittedData.duration,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.emailConfirmationSent) {
+          sent = true;
+        } else if (data?.emailConfirmationError || data?.message) {
+          errMsg = data.emailConfirmationError || data.message;
+        }
+      } catch {
+        // Fallback to Supabase Edge Function below
+      }
+
+      // 2. Fallback to Supabase Edge Function if server could not confirm delivery
+      if (!sent) {
+        const { data: edgeData, error: edgeErr } = await supabase.functions.invoke(
+          'send-free-webinar-confirmation',
+          {
+            body: {
+              registrationId: submittedData.registrationId,
+              registrationReference: submittedData.reference,
+              webinarId: submittedData.webinarId || webinarId,
+              webinarTitle: submittedData.webinarTitle,
+              fullName: submittedData.name,
+              email: submittedData.email,
+              phone: submittedData.phone,
+              date: submittedData.date,
+              time: submittedData.time,
+              duration: submittedData.duration,
+            },
+          }
+        );
+        if (!edgeErr && edgeData?.emailConfirmationSent) {
+          sent = true;
+        } else if (edgeData?.emailError || edgeErr?.message) {
+          errMsg = edgeData?.emailError || edgeErr?.message || errMsg;
+        }
+      }
+
+      if (sent) {
+        setSubmittedData((prev) =>
+          prev
+            ? { ...prev, emailConfirmationSent: true, emailConfirmationError: null }
+            : prev
+        );
+        setEmailRetryNotice('Confirmation email sent successfully!');
+      } else {
+        setEmailRetryNotice(
+          errMsg || 'Email delivery is still pending. Your registration is safe — please try again shortly.'
+        );
+      }
+    } catch {
+      setEmailRetryNotice('Unable to resend right now. Your registration is saved — please try again.');
+    } finally {
+      setIsRetryingEmail(false);
     }
   };
 
@@ -785,13 +952,41 @@ if (verifyError) {
                 </div>
                 <div className="space-y-1.5 text-xs text-slate-600">
                   <div className="flex items-start gap-2">
-                    <Mail className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                    <span>
-                      {submittedData.emailConfirmationSent
-                        ? 'Confirmation email sent to '
-                        : 'Confirmation email queued for '}
-                      <span className="font-semibold text-[#072B57]">{submittedData.email}</span>
-                    </span>
+                    <Mail
+                      className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                        submittedData.emailConfirmationSent ? 'text-emerald-600' : 'text-amber-600'
+                      }`}
+                    />
+                    <div className="space-y-1">
+                      <span>
+                        {submittedData.emailConfirmationSent
+                          ? 'Confirmation email sent to '
+                          : 'Confirmation email pending for '}
+                        <span className="font-semibold text-[#072B57]">{submittedData.email}</span>
+                      </span>
+                      {!submittedData.emailConfirmationSent && submittedData.isFree && (
+                        <div className="pt-0.5">
+                          <button
+                            type="button"
+                            onClick={handleRetryFreeConfirmationEmail}
+                            disabled={isRetryingEmail}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 px-2.5 py-1 text-[11px] font-bold text-amber-900 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            {isRetryingEmail ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>Sending Confirmation Email...</span>
+                              </>
+                            ) : (
+                              <span>Retry Confirmation Email</span>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                      {emailRetryNotice && (
+                        <p className="text-[11px] font-medium text-slate-600">{emailRetryNotice}</p>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-start gap-2">
                     <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />

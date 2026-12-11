@@ -322,7 +322,7 @@ export async function checkExistingRegistration(email: string, webinarId: string
     try {
       const query = supabase
         .from('webinar_registrations')
-        .select('id, payment_status, registration_status, payment_reference')
+        .select('id, payment_status, registration_status, payment_reference, confirmation_email_sent_at')
         .eq('email', cleanEmail)
         .eq('webinar_id', webinarId)
         .in('payment_status', ['paid', 'not_required'])

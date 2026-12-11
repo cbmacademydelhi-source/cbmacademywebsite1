@@ -966,44 +966,155 @@ app.post('/api/webinars/register-free', async (req, res) => {
       req.body.time,
       req.body.duration
     );
+    const dbEmailFields = extractDbWebinarEmailFields(webinar);
 
-    // Check duplicate registration
+    const dispatchFreeConfirmation = async (
+      details: WebinarEmailDetails,
+      regId?: string
+    ): Promise<{
+      sent: boolean;
+      messageId?: string;
+      duplicatePrevented?: boolean;
+      error?: string;
+    }> => {
+      const hasLocalResend = Boolean(
+        (process.env.RESEND_API_KEY || '').trim() && (process.env.RESEND_FROM_EMAIL || '').trim()
+      );
+
+      if (hasLocalResend) {
+        try {
+          const emailRes = await sendWebinarConfirmationEmail(details);
+          if (emailRes.success) {
+            if (regId && emailRes.status !== 'duplicate_prevented') {
+              await markConfirmationEmailSent(regId);
+            }
+            return {
+              sent: true,
+              messageId: emailRes.messageId,
+              duplicatePrevented: emailRes.status === 'duplicate_prevented',
+            };
+          }
+          console.error('[Server] Free webinar confirmation email failed via Resend:', {
+            registrationId: regId || null,
+            reference: details.registrationReference,
+            recipientEmail: details.recipientEmail,
+            message: emailRes.message,
+            httpStatus: emailRes.httpStatus ?? null,
+          });
+          return { sent: false, error: emailRes.message || 'Resend delivery failed' };
+        } catch (err: any) {
+          console.error('[Server] Free webinar confirmation email exception:', {
+            registrationId: regId || null,
+            reference: details.registrationReference,
+            recipientEmail: details.recipientEmail,
+            message: err?.message || String(err),
+          });
+          return { sent: false, error: err?.message || 'Resend dispatch exception' };
+        }
+      }
+
+      // Fallback to Supabase Edge Function when Resend secrets live in Supabase Secrets
+      try {
+        const edgeUrl = `${getSupabaseEdgeBaseUrl()}/functions/v1/send-free-webinar-confirmation`;
+        const publicApiKey = getSupabasePublicApiKey();
+        const edgeHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (publicApiKey) {
+          edgeHeaders.apikey = publicApiKey;
+        }
+        const edgeRes = await fetch(edgeUrl, {
+          method: 'POST',
+          signal: AbortSignal.timeout(10000),
+          headers: edgeHeaders,
+          body: JSON.stringify({
+            registrationId: regId,
+            registrationReference: details.registrationReference,
+            webinarId: details.webinarId,
+            webinarTitle: details.webinarTitle,
+            fullName: details.recipientName,
+            email: details.recipientEmail,
+            phone: details.recipientPhone,
+            date: details.date,
+            time: details.time,
+            duration: details.duration,
+          }),
+        });
+        const edgeData = await edgeRes.json().catch(() => null);
+        if (edgeRes.ok && edgeData?.emailConfirmationSent === true) {
+          if (regId && !edgeData?.emailConfirmationDuplicatePrevented) {
+            await markConfirmationEmailSent(regId);
+          }
+          return {
+            sent: true,
+            messageId: edgeData?.emailConfirmationId,
+            duplicatePrevented: Boolean(edgeData?.emailConfirmationDuplicatePrevented),
+          };
+        }
+        const errMsg =
+          edgeData?.emailError ||
+          edgeData?.message ||
+          `Free confirmation edge function returned HTTP ${edgeRes.status}`;
+        console.error('[Server] Free confirmation email via Supabase Edge failed:', {
+          status: edgeRes.status,
+          registrationId: regId || null,
+          reference: details.registrationReference,
+          recipientEmail: details.recipientEmail,
+          error: errMsg,
+        });
+        return { sent: false, error: errMsg };
+      } catch (edgeErr: any) {
+        console.error('[Server] Free confirmation edge function unreachable:', {
+          registrationId: regId || null,
+          reference: details.registrationReference,
+          recipientEmail: details.recipientEmail,
+          message: edgeErr?.message || String(edgeErr),
+        });
+        return {
+          sent: false,
+          error: edgeErr?.message || 'Confirmation email service temporarily unavailable',
+        };
+      }
+    };
+
+    // Check duplicate registration (prevents duplicate registrations & allows safe retry if email previously failed)
     const existing = await checkExistingRegistration(email, webinarId);
     if (existing.exists) {
-      const existingRef = (existing.record as any)?.payment_reference || 'CBM-REGISTERED';
+      const existingRec = existing.record as any;
+      const existingId = existingRec?.id ? String(existingRec.id) : undefined;
+      const existingRef = existingRec?.payment_reference || 'CBM-REGISTERED';
       const existingEmailDetails: WebinarEmailDetails = {
-        recipientEmail: email.trim(),
-        recipientName: fullName.trim(),
-        recipientPhone: contactPhone,
+        recipientEmail: (existingRec?.email || email).trim().toLowerCase(),
+        recipientName: (existingRec?.full_name || fullName).trim(),
+        recipientPhone: contactPhone || existingRec?.whatsapp_number || existingRec?.phone || '',
         webinarId: webinar.id,
         webinarTitle: webinar.title,
-        webinarDescription: webinar.description || '',
-        date: schedule.date,
-        time: schedule.time,
-        duration: schedule.duration,
-        startDatetime: schedule.startDatetime,
+        ...dbEmailFields,
+        date: dbEmailFields.date || schedule.date,
+        time: dbEmailFields.time || schedule.time,
+        duration: dbEmailFields.duration || schedule.duration,
+        durationMinutes: dbEmailFields.durationMinutes || schedule.durationMinutes,
+        startDatetime: dbEmailFields.startDatetime || schedule.startDatetime,
         registrationType: 'free',
         amount: 0,
+        registrationId: existingId,
         registrationReference: existingRef,
-        meetingUrl: webinar.meeting_url || undefined,
-        whatsappGroupUrl: webinar.whatsapp_group_url || undefined,
       };
 
-      // Ensure confirmation email is dispatched at least once
-      if (!(existing.record as any)?.confirmation_email_sent_at) {
-        sendWebinarConfirmationEmail(existingEmailDetails)
-          .then(async (emailRes) => {
-            if (emailRes.success && (existing.record as any)?.id) {
-              await markConfirmationEmailSent((existing.record as any).id);
-            }
-          })
-          .catch((err) => console.warn('[Server] Duplicate email dispatch notice:', err));
+      let emailSent = Boolean(existingRec?.confirmation_email_sent_at);
+      let emailDuplicatePrevented = emailSent;
+      let emailError: string | undefined;
+
+      // Only send if not previously accepted by Resend (safe retry on earlier failure)
+      if (!emailSent) {
+        const retryResult = await dispatchFreeConfirmation(existingEmailDetails, existingId);
+        emailSent = retryResult.sent;
+        emailDuplicatePrevented = Boolean(retryResult.duplicatePrevented);
+        emailError = retryResult.error;
       }
 
       return res.status(200).json({
         success: true,
         alreadyRegistered: true,
-        registrationId: (existing.record as any)?.id,
+        registrationId: existingId,
         reference: existingRef,
         webinarTitle: webinar.title,
         date: schedule.date,
@@ -1021,17 +1132,22 @@ app.post('/api/webinars/register-free', async (req, res) => {
           schedule.startDatetime
         ),
         whatsappConfirmationUrl: buildWhatsAppConfirmationUrl(existingEmailDetails, 'academy'),
-        emailConfirmationSent: true,
+        whatsappSupportNumber: '+91 92115 83150',
+        emailConfirmationSent: emailSent,
+        ...(emailDuplicatePrevented ? { emailConfirmationDuplicatePrevented: true } : {}),
+        ...(emailError ? { emailConfirmationError: emailError, retryAllowed: true } : {}),
         remindersScheduled: ['24h_before', '1h_before', '15m_before'],
         postWebinarFollowupScheduled: true,
-        message: 'You are already registered for this webinar! We have sent the confirmation and joining details to your email.',
+        message: emailSent
+          ? 'You are already registered for this webinar! Your confirmation and joining details are in your inbox.'
+          : 'Your registration is saved! Confirmation email delivery is pending — you can safely retry sending it.',
       });
     }
 
     const emailConsent = emailRemindersConsent !== false;
     const whatsappConsent = whatsappUpdatesConsent !== false;
 
-    // Save registration to Supabase
+    // 1. Save registration to Supabase first
     const saved = await saveWebinarRegistration({
       webinar_id: webinar.id,
       webinar_title: webinar.title,
@@ -1052,36 +1168,31 @@ app.post('/api/webinars/register-free', async (req, res) => {
       registration_status: 'approved',
     });
 
+    // 2. Retrieve student's saved name & email and populate complete dynamic webinar details
+    const savedRecord = (await getRegistrationByIdOrRef(saved.id)) || null;
+    const studentEmail = (savedRecord?.email || email).trim().toLowerCase();
+    const studentName = (savedRecord?.full_name || fullName).trim();
+
     const confirmationDetails: WebinarEmailDetails = {
-      recipientEmail: email.trim(),
-      recipientName: fullName.trim(),
-      recipientPhone: contactPhone,
+      recipientEmail: studentEmail,
+      recipientName: studentName,
+      recipientPhone: contactPhone || savedRecord?.whatsapp_number || savedRecord?.phone || '',
       webinarId: webinar.id,
       webinarTitle: webinar.title,
-      webinarDescription: webinar.description || '',
-      date: schedule.date,
-      time: schedule.time,
-      duration: schedule.duration,
-      startDatetime: schedule.startDatetime,
+      ...dbEmailFields,
+      date: dbEmailFields.date || schedule.date,
+      time: dbEmailFields.time || schedule.time,
+      duration: dbEmailFields.duration || schedule.duration,
+      durationMinutes: dbEmailFields.durationMinutes || schedule.durationMinutes,
+      startDatetime: dbEmailFields.startDatetime || schedule.startDatetime,
       registrationType: 'free',
       amount: 0,
+      registrationId: saved.id,
       registrationReference: saved.reference,
-      meetingUrl: webinar.meeting_url || undefined,
-      whatsappGroupUrl: webinar.whatsapp_group_url || undefined,
     };
 
-    // Send automated confirmation email & optional WhatsApp webhook notification
-    const emailPromise = sendWebinarConfirmationEmail(confirmationDetails)
-      .then(async (emailRes) => {
-        if (emailRes.success) {
-          await markConfirmationEmailSent(saved.id);
-        }
-        return emailRes;
-      })
-      .catch((err) => {
-        console.warn('[Server] Email dispatch error:', err);
-        return { success: false, message: 'Queued' };
-      });
+    // 3. Automatically trigger mandatory confirmation email via Resend immediately after registration
+    const emailPromise = dispatchFreeConfirmation(confirmationDetails, saved.id);
 
     const waPromise = whatsappConsent
       ? sendWhatsAppNotification(confirmationDetails, 'confirmation')
@@ -1106,17 +1217,22 @@ app.post('/api/webinars/register-free', async (req, res) => {
 
     const [emailResult, waResult] = await Promise.race([
       Promise.all([emailPromise, waPromise]),
-      new Promise<[{ success: boolean }, { dispatched: boolean; whatsappUrl: string }]>((resolve) =>
+      new Promise<
+        [
+          { sent: boolean; messageId?: string; duplicatePrevented?: boolean; error?: string },
+          { dispatched: boolean; whatsappUrl: string },
+        ]
+      >((resolve) =>
         setTimeout(
           () =>
             resolve([
-              { success: true },
+              { sent: false, error: 'Confirmation email timed out awaiting Resend response' },
               {
                 dispatched: false,
                 whatsappUrl: buildWhatsAppConfirmationUrl(confirmationDetails, 'academy'),
               },
             ]),
-          3500
+          10000
         )
       ),
     ]);
@@ -1141,17 +1257,199 @@ app.post('/api/webinars/register-free', async (req, res) => {
         schedule.startDatetime
       ),
       whatsappConfirmationUrl: waResult.whatsappUrl,
-      emailConfirmationSent: Boolean(emailResult?.success),
+      whatsappSupportNumber: '+91 92115 83150',
+      emailConfirmationSent: Boolean(emailResult?.sent),
+      ...(emailResult?.messageId ? { emailConfirmationId: emailResult.messageId } : {}),
+      ...(emailResult?.duplicatePrevented ? { emailConfirmationDuplicatePrevented: true } : {}),
+      ...(!emailResult?.sent
+        ? {
+            emailConfirmationError:
+              emailResult?.error || 'Confirmation email could not be delivered yet.',
+            retryAllowed: true,
+          }
+        : {}),
       whatsappConfirmationDispatched: Boolean(waResult?.dispatched),
       remindersScheduled: emailConsent ? ['24h_before', '1h_before', '15m_before'] : [],
       postWebinarFollowupScheduled: emailConsent,
-      message: 'Registration Confirmed! Confirmation email and calendar invite have been dispatched.',
+      message: emailResult?.sent
+        ? 'Registration Confirmed! Confirmation email and joining details have been sent.'
+        : 'Registration Confirmed! Your seat is saved, and you can retry sending the confirmation email.',
     });
   } catch (error: any) {
     console.error('[Server] Free registration error:', error);
     return res.status(500).json({
       success: false,
       message: 'Something went wrong while completing your registration. Please try again.',
+    });
+  }
+});
+
+/**
+ * 1B. SAFE RETRY FOR FREE WEBINAR CONFIRMATION EMAIL (Independent of Razorpay)
+ */
+app.post('/api/webinars/retry-confirmation-email', async (req, res) => {
+  try {
+    const { registrationId, reference, email, webinarId, fullName, phone, webinarTitle, date, time, duration } =
+      req.body || {};
+
+    const cleanRegId = typeof registrationId === 'string' ? registrationId.trim() : '';
+    const cleanRef = typeof reference === 'string' ? reference.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanWebinarId = typeof webinarId === 'string' ? webinarId.trim() : '';
+
+    let reg =
+      (cleanRegId ? await getRegistrationByIdOrRef(cleanRegId) : null) ||
+      (cleanRef ? await getRegistrationByIdOrRef(cleanRef) : null);
+
+    if (!reg && cleanEmail && cleanWebinarId) {
+      const existing = await checkExistingRegistration(cleanEmail, cleanWebinarId);
+      if (existing.exists && existing.record) {
+        reg = existing.record as any;
+      }
+    }
+
+    if (reg && reg.registration_type === 'paid') {
+      return res.status(400).json({
+        success: false,
+        code: 'PAID_REGISTRATION_NOT_ELIGIBLE',
+        message: 'Paid registration confirmations are handled only after Razorpay payment verification.',
+      });
+    }
+
+    const resolvedWebinarId = reg?.webinar_id || cleanWebinarId;
+    const webinar = resolvedWebinarId ? await getWebinarById(resolvedWebinarId) : null;
+    if (webinar && Number(webinar.price) > 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'PAID_WEBINAR_REQUIRES_PAYMENT',
+        message: 'Paid webinar confirmations are triggered only after Razorpay payment verification.',
+      });
+    }
+
+    if (reg?.confirmation_email_sent_at) {
+      return res.status(200).json({
+        success: true,
+        emailConfirmationSent: true,
+        emailConfirmationDuplicatePrevented: true,
+        message: 'Confirmation email has already been sent for this registration.',
+      });
+    }
+
+    const recipientEmail = (reg?.email || cleanEmail || '').trim().toLowerCase();
+    const recipientName = (reg?.full_name || fullName || '').trim();
+    if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid student email address is required to retry the confirmation email.',
+      });
+    }
+
+    const schedule = formatWebinarSchedule(webinar, date, time, duration);
+    const dbEmailFields = extractDbWebinarEmailFields(webinar);
+    const finalRef =
+      reg?.payment_reference || cleanRef || `CBM-WEB-2026-${Date.now().toString(36).slice(-5).toUpperCase()}`;
+
+    const details: WebinarEmailDetails = {
+      recipientEmail,
+      recipientName,
+      recipientPhone: (reg?.whatsapp_number || reg?.phone || phone || '').trim(),
+      webinarId: resolvedWebinarId || 'free-webinar',
+      webinarTitle: webinar?.title || reg?.webinar_title || webinarTitle || 'CBM Academy Webinar',
+      ...dbEmailFields,
+      date: dbEmailFields.date || schedule.date,
+      time: dbEmailFields.time || schedule.time,
+      duration: dbEmailFields.duration || schedule.duration,
+      durationMinutes: dbEmailFields.durationMinutes || schedule.durationMinutes,
+      startDatetime: dbEmailFields.startDatetime || schedule.startDatetime,
+      registrationType: 'free',
+      amount: 0,
+      registrationId: reg?.id || cleanRegId || undefined,
+      registrationReference: finalRef,
+    };
+
+    const hasLocalResend = Boolean(
+      (process.env.RESEND_API_KEY || '').trim() && (process.env.RESEND_FROM_EMAIL || '').trim()
+    );
+
+    if (hasLocalResend) {
+      const emailRes = await sendWebinarConfirmationEmail(details);
+      if (emailRes.success) {
+        if (reg?.id && emailRes.status !== 'duplicate_prevented') {
+          await markConfirmationEmailSent(reg.id);
+        }
+        return res.status(200).json({
+          success: true,
+          emailConfirmationSent: true,
+          emailConfirmationId: emailRes.messageId,
+          ...(emailRes.status === 'duplicate_prevented'
+            ? { emailConfirmationDuplicatePrevented: true }
+            : {}),
+          message: 'Confirmation email sent successfully.',
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        emailConfirmationSent: false,
+        emailConfirmationError: emailRes.message || 'Resend delivery failed',
+        retryAllowed: true,
+        message: 'Could not deliver confirmation email yet. Please try again shortly.',
+      });
+    }
+
+    // Fallback to Supabase Edge Function
+    const edgeUrl = `${getSupabaseEdgeBaseUrl()}/functions/v1/send-free-webinar-confirmation`;
+    const publicApiKey = getSupabasePublicApiKey();
+    const edgeHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (publicApiKey) edgeHeaders.apikey = publicApiKey;
+
+    const edgeRes = await fetch(edgeUrl, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10000),
+      headers: edgeHeaders,
+      body: JSON.stringify({
+        registrationId: reg?.id || cleanRegId || undefined,
+        registrationReference: finalRef,
+        webinarId: details.webinarId,
+        webinarTitle: details.webinarTitle,
+        fullName: recipientName,
+        email: recipientEmail,
+        phone: details.recipientPhone,
+        date: details.date,
+        time: details.time,
+        duration: details.duration,
+      }),
+    });
+    const edgeData = await edgeRes.json().catch(() => null);
+    if (edgeRes.ok && edgeData?.emailConfirmationSent === true) {
+      if (reg?.id && !edgeData?.emailConfirmationDuplicatePrevented) {
+        await markConfirmationEmailSent(reg.id);
+      }
+      return res.status(200).json({
+        success: true,
+        emailConfirmationSent: true,
+        emailConfirmationId: edgeData?.emailConfirmationId,
+        ...(edgeData?.emailConfirmationDuplicatePrevented
+          ? { emailConfirmationDuplicatePrevented: true }
+          : {}),
+        message: 'Confirmation email sent successfully.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      emailConfirmationSent: false,
+      emailConfirmationError:
+        edgeData?.emailError || edgeData?.message || 'Confirmation email service unavailable.',
+      retryAllowed: true,
+      message: 'Could not deliver confirmation email yet. Your registration remains saved.',
+    });
+  } catch (error: any) {
+    console.error('[Server] Retry confirmation email error:', error);
+    return res.status(500).json({
+      success: false,
+      emailConfirmationSent: false,
+      retryAllowed: true,
+      message: 'Failed to retry confirmation email. Please try again.',
     });
   }
 });
