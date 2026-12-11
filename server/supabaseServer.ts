@@ -169,6 +169,7 @@ export interface ServerWebinarRecord {
 
 export interface NewRegistrationRecord {
   id?: string;
+  submission_id?: string | null;
   webinar_id: string;
   webinar_title?: string;
   full_name: string;
@@ -226,8 +227,10 @@ const memoryReminderLogs: ServerReminderLog[] = [];
 
 function mapWebsiteSubmissionToRegistration(s: any): NewRegistrationRecord {
   const fd = s?.form_data || {};
+  const submissionId = s?.id !== undefined && s?.id !== null ? String(s.id) : null;
   return {
-    id: fd.id || String(s.id),
+    id: fd.id || submissionId || '',
+    submission_id: submissionId,
     webinar_id: fd.webinar_id || 'webinar-live-masterclass',
     webinar_title: fd.webinar_title || s.course || 'Live Webinar',
     full_name: s.name || fd.full_name || '',
@@ -283,6 +286,7 @@ async function syncWebsiteSubmissionRegistration(
       const match = rows.find((row: any) => {
         const fd = row?.form_data || {};
         return (
+          (reg.submission_id && String(row.id) === String(reg.submission_id)) ||
           (reg.id && (fd.id === reg.id || String(row.id) === String(reg.id))) ||
           (reg.razorpay_order_id && fd.razorpay_order_id === reg.razorpay_order_id) ||
           (reg.payment_reference &&
@@ -423,7 +427,7 @@ export async function getWebinarRegistrationCount(webinarId: string): Promise<nu
  */
 export async function saveWebinarRegistration(
   record: NewRegistrationRecord
-): Promise<{ success: boolean; id: string; reference: string; error?: string }> {
+): Promise<{ success: boolean; id: string; submissionId?: string; reference: string; error?: string }> {
   const refCode = record.payment_reference || `CBM-WEB-2026-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
   const nowIso = new Date().toISOString();
 
@@ -450,6 +454,7 @@ export async function saveWebinarRegistration(
 
   const supabase = getSupabaseServer();
   let savedToSupabase = false;
+  let savedSubmissionId: string | undefined;
 
   if (supabase) {
     // 1. Primary: Try webinar_registrations table with quick timeout
@@ -493,6 +498,11 @@ export async function saveWebinarRegistration(
       const { data: subData, error: subError } = await withTimeout(subQuery, 1500);
       if (!subError && subData && subData.length > 0) {
         savedToSupabase = true;
+        const insertedRowId = (subData[0] as any)?.id;
+        if (insertedRowId !== undefined && insertedRowId !== null) {
+          savedSubmissionId = String(insertedRowId);
+          finalRecord.submission_id = savedSubmissionId;
+        }
       }
     } catch (subErr: any) {
       console.warn('[Supabase] website_submissions insert notice:', subErr?.message);
@@ -517,7 +527,17 @@ export async function saveWebinarRegistration(
 
   memoryRegistrations.unshift(finalRecord);
 
-  return { success: true, id: finalRecord.id!, reference: refCode };
+  const returnedId =
+    record.registration_type === 'free' && savedSubmissionId
+      ? savedSubmissionId
+      : finalRecord.id!;
+
+  return {
+    success: true,
+    id: returnedId,
+    ...(savedSubmissionId ? { submissionId: savedSubmissionId } : {}),
+    reference: refCode,
+  };
 }
 
 /**
@@ -583,6 +603,7 @@ export async function getRegistrationByIdOrRef(
   const inMem = memoryRegistrations.find(
     (r) =>
       r.id === cleanId ||
+      r.submission_id === cleanId ||
       r.payment_reference === cleanId ||
       r.razorpay_order_id === cleanId ||
       r.razorpay_payment_id === cleanId ||
@@ -613,7 +634,9 @@ export async function markConfirmationEmailSent(registrationId: string): Promise
     await syncWebsiteSubmissionRegistration(existing, { confirmation_email_sent_at: nowIso });
   }
 
-  const inMem = memoryRegistrations.find((r) => r.id === registrationId);
+  const inMem = memoryRegistrations.find(
+    (r) => r.id === registrationId || r.submission_id === registrationId
+  );
   if (inMem) {
     inMem.confirmation_email_sent_at = nowIso;
   }
