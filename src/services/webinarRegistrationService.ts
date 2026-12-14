@@ -443,18 +443,57 @@ export async function fetchAdminRegistrations(
   token: string,
   filters?: { type?: 'free' | 'paid'; status?: string }
 ): Promise<WebinarRegistration[]> {
-  const params = new URLSearchParams();
-  if (filters?.type) params.append('type', filters.type);
-  if (filters?.status) params.append('status', filters.status);
+  const { data: rows, error } = await supabase
+    .from('website_submissions')
+    .select('id, name, email, phone, course, form_data, created_at')
+    .eq('form_type', 'webinar_registration')
+    .order('created_at', { ascending: false });
 
-  const queryUrl = `/api/webinars/registrations?${params.toString()}`;
-  const json = await adminFetchJson<{ registrations?: WebinarRegistration[] }>(
-    queryUrl,
-    token,
-    undefined,
-    'Failed to fetch registrations.'
-  );
-  return json.registrations || [];
+  if (error) {
+    console.error('Failed to fetch webinar registrations:', error);
+    throw new Error('Failed to fetch registrations: ' + error.message);
+  }
+
+  const registrations: WebinarRegistration[] = (rows || []).map((row: any) => {
+    const fd = row.form_data || {};
+    const amount = Number(fd.amount ?? 0);
+    const isPaid = fd.paymentStatus === 'paid' ||
+      fd.payment_status === 'paid';
+
+    return {
+      id: row.id,
+      webinar_id: fd.webinarId || fd.webinar_id || '',
+      webinar_title: fd.webinarTitle || fd.webinar_title || row.course || '',
+      full_name: fd.fullName || fd.full_name || row.name || '',
+      email: fd.email || row.email || '',
+      phone: fd.phone || row.phone || '',
+      whatsapp_number: fd.whatsappNumber || fd.whatsapp_number || row.phone || '',
+      registration_type: amount > 0 ? 'paid' : 'free',
+      amount,
+      currency: fd.currency || 'INR',
+      payment_status: isPaid ? 'paid' : amount > 0 ? 'pending' : 'not_required',
+      registration_status: fd.registrationStatus || fd.registration_status || 'approved',
+      payment_reference: fd.payment_reference || fd.reference || fd.receipt || '',
+      razorpay_order_id: fd.razorpayOrderId || fd.razorpay_order_id || '',
+      razorpay_payment_id: fd.razorpayPaymentId || fd.razorpay_payment_id || '',
+      razorpay_signature: fd.razorpaySignature || fd.razorpay_signature || '',
+      paid_at: fd.paidAt || fd.paid_at || null,
+      created_at: row.created_at,
+      registered_at: row.created_at,
+      attendance_status: fd.attendanceStatus || fd.attendance_status || 'registered',
+      email_reminders_consent: Boolean(fd.emailRemindersConsent ?? fd.email_reminders_consent),
+      whatsapp_updates_consent: Boolean(fd.whatsappUpdatesConsent ?? fd.whatsapp_updates_consent),
+    } as WebinarRegistration;
+  });
+
+  return registrations.filter((reg) => {
+    if (filters?.type && reg.registration_type !== filters.type) return false;
+    if (filters?.status && filters.status !== 'all') {
+      if (reg.payment_status !== filters.status &&
+          reg.registration_status !== filters.status) return false;
+    }
+    return true;
+  });
 }
 
 /**
