@@ -524,9 +524,27 @@ if (verifyError) {
       console.warn('Server registration dispatch notice:', apiErr);
     }
 
+    const SUBMISSION_UUID_RE =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    const isValidUuid = (value: unknown): value is string =>
+      typeof value === 'string' && SUBMISSION_UUID_RE.test(value.trim());
+
+    const generateUuidV4 = (): string => {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+      }
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        const v = c === 'x' ? r : (r & 0x3) | 0x8;
+        return v.toString(16);
+      });
+    };
+
     const parseFreeConfirmationResponse = (data: any) => {
       const duplicatePrevented = Boolean(
-        data?.emailConfirmationDuplicatePrevented ||
+        data?.duplicatePrevented ||
+          data?.emailConfirmationDuplicatePrevented ||
           data?.alreadySent ||
           data?.duplicate ||
           data?.status === 'duplicate_prevented'
@@ -543,45 +561,40 @@ if (verifyError) {
       return { sent, duplicatePrevented, errorMsg };
     };
 
-    // Fallback: Direct Supabase persistence only if server API could not save
-    let fallbackRegistrationId: string | undefined;
+    const extractInvokeError = async (edgeErr: any): Promise<string> => {
+      let msg = edgeErr?.message || 'Confirmation email could not be delivered yet.';
+      try {
+        const ctx = edgeErr?.context;
+        if (ctx && typeof ctx.json === 'function') {
+          const errBody = await ctx.json().catch(() => null);
+          if (errBody?.emailError || errBody?.error || errBody?.message) {
+            msg = String(errBody.emailError || errBody.error || errBody.message);
+          }
+        } else if (ctx && typeof ctx.text === 'function') {
+          const errText = await ctx.text().catch(() => '');
+          if (errText) msg = errText.slice(0, 300);
+        }
+      } catch {
+        // Keep fallback message
+      }
+      return msg;
+    };
+
+    // Fallback: Direct Supabase persistence when Express API route is unavailable (e.g. static hosting)
     let savedSubmissionId: string | undefined;
     let fallbackReference: string | undefined;
 
     if (!savedSuccessfully && !submissionErrorMessage) {
-      fallbackRegistrationId = `reg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const submissionUuid = generateUuidV4();
       fallbackReference = `CBM-WEB-2026-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
       try {
-        const regRecord = {
-          id: fallbackRegistrationId,
-          webinar_id: webinarId,
-          webinar_title: webinarTitle,
-          full_name: cleanFullName,
-          email: cleanEmail,
-          whatsapp_number: cleanPhone,
-          phone: cleanPhone,
-          registration_type: 'free',
-          amount: 0,
-          currency: 'INR',
-          payment_status: 'not_required',
-          registration_status: 'approved',
-          payment_reference: fallbackReference,
-          email_reminders_consent: emailRemindersConsent,
-          whatsapp_updates_consent: whatsappUpdatesConsent,
-        };
-
-        const { error: regError } = await supabase
-          .from('webinar_registrations')
-          .insert([regRecord]);
-
-        if (!regError) {
-          savedSuccessfully = true;
-        }
-
-        const { data: subInsertData, error: subError } = await supabase
+        // Insert into website_submissions with an explicit UUID v4 id and WITHOUT .select('id'):
+        // Public/anon RLS allows INSERT on website_submissions but blocks SELECT/RETURNING (42501).
+        const { error: subError } = await supabase
           .from('website_submissions')
           .insert([
             {
+              id: submissionUuid,
               form_type: 'webinar_registration',
               name: cleanFullName,
               email: cleanEmail,
@@ -589,7 +602,8 @@ if (verifyError) {
               course: webinarTitle,
               message: `[Webinar Registration] ${webinarTitle} - Date: ${webinarDate} ${webinarTime} (FREE)`,
               form_data: {
-                id: fallbackRegistrationId,
+                id: submissionUuid,
+                submission_id: submissionUuid,
                 full_name: cleanFullName,
                 email: cleanEmail,
                 phone: cleanPhone,
@@ -608,15 +622,18 @@ if (verifyError) {
                 whatsapp_updates_consent: whatsappUpdatesConsent,
               },
             },
-          ])
-          .select('id');
+          ]);
 
         if (!subError) {
           savedSuccessfully = true;
-          const insertedId = subInsertData?.[0]?.id;
-          if (insertedId !== undefined && insertedId !== null) {
-            savedSubmissionId = String(insertedId);
-          }
+          savedSubmissionId = submissionUuid;
+        } else {
+          console.error('[Free Registration] website_submissions insert failed:', {
+            code: subError.code,
+            message: subError.message,
+            details: subError.details,
+            hint: subError.hint,
+          });
         }
 
         const { error: contactError } = await supabase.from('contact_submissions').insert([
@@ -630,40 +647,67 @@ if (verifyError) {
 
         if (!contactError) {
           savedSuccessfully = true;
+        } else {
+          console.warn('[Free Registration] contact_submissions backup insert notice:', contactError.message);
         }
       } catch (dbErr: any) {
-        console.warn('Direct Supabase fallback insert exception:', dbErr);
+        console.error('[Free Registration] Direct Supabase fallback insert exception:', dbErr);
       }
     }
 
-    // Trigger deployed send-free-webinar-confirmation Edge Function with actual website_submissions.id
+    // Automatically invoke deployed send-free-webinar-confirmation Edge Function with actual website_submissions.id UUID
     // for fallback direct-Supabase saves (server route already invokes it once to prevent duplicate emails).
     let edgeFreeConfirm: { sent: boolean; duplicatePrevented: boolean; errorMsg: string; raw?: any } | null = null;
-    if (savedSuccessfully && !serverConfirmation && savedSubmissionId) {
-      try {
-        const { data: edgeData, error: edgeErr } = await supabase.functions.invoke(
-          'send-free-webinar-confirmation',
-          {
-            body: { registrationId: savedSubmissionId },
+    if (savedSuccessfully && !serverConfirmation) {
+      if (isValidUuid(savedSubmissionId)) {
+        try {
+          const { data: edgeData, error: edgeErr } = await supabase.functions.invoke(
+            'send-free-webinar-confirmation',
+            {
+              body: { registrationId: savedSubmissionId },
+            }
+          );
+          if (!edgeErr) {
+            const parsed = parseFreeConfirmationResponse(edgeData);
+            if (!parsed.sent) {
+              console.error('[Free Registration] send-free-webinar-confirmation returned unsent response:', {
+                registrationId: savedSubmissionId,
+                response: edgeData,
+              });
+            }
+            edgeFreeConfirm = { ...parsed, raw: edgeData };
+          } else {
+            const detailedMsg = await extractInvokeError(edgeErr);
+            console.error('[Free Registration] send-free-webinar-confirmation invoke error:', {
+              registrationId: savedSubmissionId,
+              error: detailedMsg,
+              rawError: edgeErr,
+            });
+            edgeFreeConfirm = {
+              sent: false,
+              duplicatePrevented: false,
+              errorMsg: detailedMsg,
+            };
           }
-        );
-        if (!edgeErr) {
-          const parsed = parseFreeConfirmationResponse(edgeData);
-          edgeFreeConfirm = { ...parsed, raw: edgeData };
-        } else {
-          console.error('[Free Registration] Edge confirmation email error:', edgeErr);
+        } catch (edgeInvokeErr: any) {
+          console.error('[Free Registration] send-free-webinar-confirmation invoke exception:', {
+            registrationId: savedSubmissionId,
+            error: edgeInvokeErr?.message || String(edgeInvokeErr),
+          });
           edgeFreeConfirm = {
             sent: false,
             duplicatePrevented: false,
-            errorMsg: edgeErr?.message || 'Confirmation email could not be delivered yet.',
+            errorMsg: edgeInvokeErr?.message || 'Confirmation email could not be delivered yet.',
           };
         }
-      } catch (edgeInvokeErr: any) {
-        console.error('[Free Registration] Edge confirmation email invoke failed:', edgeInvokeErr);
+      } else {
+        console.error('[Free Registration] Skipping confirmation email: missing valid website_submissions UUID.', {
+          savedSubmissionId: savedSubmissionId || null,
+        });
         edgeFreeConfirm = {
           sent: false,
           duplicatePrevented: false,
-          errorMsg: edgeInvokeErr?.message || 'Confirmation email could not be delivered yet.',
+          errorMsg: 'Registration was saved without a website_submissions UUID. Please contact support or retry.',
         };
       }
     }
@@ -671,17 +715,18 @@ if (verifyError) {
     setIsSubmitting(false);
 
     if (savedSuccessfully) {
-      const confirmedRegId =
-        serverConfirmation?.submissionId ||
-        serverConfirmation?.registrationId ||
-        savedSubmissionId ||
-        edgeFreeConfirm?.raw?.registrationId ||
-        fallbackRegistrationId;
+      const confirmedUuid = [
+        serverConfirmation?.submissionId,
+        serverConfirmation?.registrationId,
+        savedSubmissionId,
+        edgeFreeConfirm?.raw?.registrationId,
+      ].find((candidate) => isValidUuid(candidate));
+
       const refCode =
         serverConfirmation?.reference ||
         edgeFreeConfirm?.raw?.reference ||
         fallbackReference ||
-        confirmedRegId;
+        confirmedUuid;
       const confirmedEmailSent = Boolean(
         serverConfirmation?.emailConfirmationSent || edgeFreeConfirm?.sent
       );
@@ -690,6 +735,14 @@ if (verifyError) {
         : edgeFreeConfirm?.errorMsg ||
           serverConfirmation?.emailConfirmationError ||
           'Confirmation email could not be delivered yet. You can safely retry below.';
+
+      if (!confirmedEmailSent && confirmedEmailError) {
+        console.warn('[Free Registration] Registration confirmed with pending email:', {
+          registrationId: confirmedUuid || null,
+          reference: refCode || null,
+          error: confirmedEmailError,
+        });
+      }
 
       setSubmittedData({
         name: cleanFullName,
@@ -701,7 +754,7 @@ if (verifyError) {
         date: serverConfirmation?.date || edgeFreeConfirm?.raw?.date || webinarDate,
         time: serverConfirmation?.time || edgeFreeConfirm?.raw?.time || webinarTime,
         duration: serverConfirmation?.duration || edgeFreeConfirm?.raw?.duration || webinarDuration,
-        registrationId: confirmedRegId,
+        registrationId: confirmedUuid,
         reference: refCode,
         isFree: true,
         meetingUrl:
@@ -746,6 +799,11 @@ if (verifyError) {
       return;
     }
 
+    const UUID_RE =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const isUuid = (val: unknown): val is string =>
+      typeof val === 'string' && UUID_RE.test(val.trim());
+
     setIsRetryingEmail(true);
     setEmailRetryNotice('');
     try {
@@ -757,7 +815,8 @@ if (verifyError) {
 
       const parseRetryResponse = (data: any) => {
         const duplicatePrevented = Boolean(
-          data?.emailConfirmationDuplicatePrevented ||
+          data?.duplicatePrevented ||
+            data?.emailConfirmationDuplicatePrevented ||
             data?.alreadySent ||
             data?.duplicate ||
             data?.status === 'duplicate_prevented'
@@ -773,8 +832,8 @@ if (verifyError) {
         return { isSent, message };
       };
 
-      // Primary: Invoke deployed send-free-webinar-confirmation directly with actual website_submissions.id
-      if (registrationId) {
+      // Primary: Invoke deployed send-free-webinar-confirmation directly with actual website_submissions.id UUID
+      if (isUuid(registrationId)) {
         const { data: edgeData, error: edgeErr } = await supabase.functions.invoke(
           'send-free-webinar-confirmation',
           {
@@ -785,14 +844,38 @@ if (verifyError) {
           const parsed = parseRetryResponse(edgeData);
           if (parsed.isSent) {
             sent = true;
-          } else if (parsed.message) {
-            errMsg = parsed.message;
+          } else {
+            errMsg = parsed.message || 'Confirmation email was not accepted by the email service.';
+            console.error('[Retry Confirmation Email] Edge Function returned unsent response:', {
+              registrationId,
+              response: edgeData,
+            });
           }
-        } else if (edgeErr?.message) {
-          errMsg = edgeErr.message;
+        } else {
+          errMsg = edgeErr?.message || 'Confirmation email request failed.';
+          try {
+            const ctx = (edgeErr as any)?.context;
+            if (ctx && typeof ctx.json === 'function') {
+              const errBody = await ctx.json().catch(() => null);
+              if (errBody?.emailError || errBody?.error || errBody?.message) {
+                errMsg = String(errBody.emailError || errBody.error || errBody.message);
+              }
+            }
+          } catch {
+            // keep default errMsg
+          }
+          console.error('[Retry Confirmation Email] Edge Function invoke error:', {
+            registrationId,
+            error: errMsg,
+            rawError: edgeErr,
+          });
         }
       } else {
-        // Fallback only if registrationId is unavailable in client state: let server resolve website_submissions.id
+        console.warn(
+          '[Retry Confirmation Email] Valid website_submissions UUID not present on client; attempting server lookup.',
+          { receivedRegistrationId: registrationId || null, reference: submittedData.reference || null }
+        );
+        // Fallback only if valid UUID is unavailable in client state: let server resolve website_submissions.id
         const res = await apiFetch('/api/webinars/retry-confirmation-email', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -829,7 +912,8 @@ if (verifyError) {
           errMsg || 'Email delivery is still pending. Your registration is safe — please try again shortly.'
         );
       }
-    } catch {
+    } catch (retryErr: any) {
+      console.error('[Retry Confirmation Email] Exception:', retryErr);
       setEmailRetryNotice('Unable to resend right now. Your registration is saved — please try again.');
     } finally {
       setIsRetryingEmail(false);
@@ -840,6 +924,7 @@ if (verifyError) {
     setIsSuccess(false);
     setErrors({});
     setServerError('');
+    setEmailRetryNotice('');
     setPaymentStage('idle');
     onClose();
   };

@@ -888,6 +888,13 @@ app.post('/api/forms/brochure', async (req, res) => {
   }
 });
 
+const SUBMISSION_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isValidSubmissionUuid(value: unknown): value is string {
+  return typeof value === 'string' && SUBMISSION_UUID_RE.test(value.trim());
+}
+
 function parseFreeConfirmationEdgeResponse(edgeData: any): {
   sent: boolean;
   duplicatePrevented: boolean;
@@ -895,7 +902,8 @@ function parseFreeConfirmationEdgeResponse(edgeData: any): {
   error?: string;
 } {
   const duplicatePrevented = Boolean(
-    edgeData?.emailConfirmationDuplicatePrevented ||
+    edgeData?.duplicatePrevented ||
+      edgeData?.emailConfirmationDuplicatePrevented ||
       edgeData?.alreadySent ||
       edgeData?.duplicate ||
       edgeData?.status === 'duplicate_prevented'
@@ -916,6 +924,25 @@ function parseFreeConfirmationEdgeResponse(edgeData: any): {
   };
 }
 
+async function extractSupabaseInvokeErrorMessage(edgeErr: any): Promise<string> {
+  let errMsg = edgeErr?.message || 'Supabase Edge Function invocation failed.';
+  try {
+    const ctx = edgeErr?.context;
+    if (ctx && typeof ctx.json === 'function') {
+      const errBody = await ctx.json().catch(() => null);
+      if (errBody?.emailError || errBody?.error || errBody?.message) {
+        errMsg = String(errBody.emailError || errBody.error || errBody.message);
+      }
+    } else if (ctx && typeof ctx.text === 'function') {
+      const errText = await ctx.text().catch(() => '');
+      if (errText) errMsg = errText.slice(0, 300);
+    }
+  } catch {
+    // Keep fallback errMsg
+  }
+  return errMsg;
+}
+
 async function invokeFreeWebinarConfirmationFunction(registrationId: string): Promise<{
   sent: boolean;
   duplicatePrevented?: boolean;
@@ -923,8 +950,14 @@ async function invokeFreeWebinarConfirmationFunction(registrationId: string): Pr
   error?: string;
 }> {
   const cleanRegistrationId = String(registrationId || '').trim();
-  if (!cleanRegistrationId) {
-    return { sent: false, error: 'Missing saved website_submissions registration ID.' };
+  if (!isValidSubmissionUuid(cleanRegistrationId)) {
+    const errMsg = cleanRegistrationId
+      ? `Invalid registration UUID (${cleanRegistrationId}); expected website_submissions.id UUID.`
+      : 'Missing saved website_submissions.id UUID.';
+    console.error('[Server] Refusing to invoke send-free-webinar-confirmation without valid UUID:', {
+      receivedRegistrationId: cleanRegistrationId || null,
+    });
+    return { sent: false, error: errMsg };
   }
 
   const supabase = getSupabaseServer();
@@ -942,13 +975,17 @@ async function invokeFreeWebinarConfirmationFunction(registrationId: string): Pr
         if (parsed.sent) {
           return parsed;
         }
+        console.error('[Server] send-free-webinar-confirmation returned unsent response:', {
+          registrationId: cleanRegistrationId,
+          response: edgeData,
+        });
         return {
           sent: false,
           error: parsed.error || 'Confirmation email was not accepted by the email service.',
         };
       }
 
-      const errMsg = edgeErr?.message || 'Supabase Edge Function invocation failed.';
+      const errMsg = await extractSupabaseInvokeErrorMessage(edgeErr);
       console.error('[Server] send-free-webinar-confirmation invoke error:', {
         registrationId: cleanRegistrationId,
         error: errMsg,
@@ -984,20 +1021,32 @@ async function invokeFreeWebinarConfirmationFunction(registrationId: string): Pr
       if (parsed.sent) {
         return parsed;
       }
+      console.error('[Server] send-free-webinar-confirmation HTTP response unsent:', {
+        registrationId: cleanRegistrationId,
+        status: edgeRes.status,
+        response: edgeData,
+      });
       return {
         sent: false,
         error: parsed.error || `Free confirmation edge function returned HTTP ${edgeRes.status}`,
       };
     }
-    return {
-      sent: false,
-      error:
-        edgeData?.emailError ||
-        edgeData?.error ||
-        edgeData?.message ||
-        `Free confirmation edge function returned HTTP ${edgeRes.status}`,
-    };
+    const errMsg =
+      edgeData?.emailError ||
+      edgeData?.error ||
+      edgeData?.message ||
+      `Free confirmation edge function returned HTTP ${edgeRes.status}`;
+    console.error('[Server] send-free-webinar-confirmation HTTP error:', {
+      registrationId: cleanRegistrationId,
+      status: edgeRes.status,
+      error: errMsg,
+    });
+    return { sent: false, error: errMsg };
   } catch (edgeErr: any) {
+    console.error('[Server] send-free-webinar-confirmation fetch exception:', {
+      registrationId: cleanRegistrationId,
+      error: edgeErr?.message || String(edgeErr),
+    });
     return {
       sent: false,
       error: edgeErr?.message || 'Confirmation email service temporarily unavailable',
@@ -1095,10 +1144,10 @@ app.post('/api/webinars/register-free', async (req, res) => {
       duplicatePrevented?: boolean;
       error?: string;
     }> => {
-      const targetSubmissionId = (submissionId || '').trim();
+      const targetSubmissionId = isValidSubmissionUuid(submissionId) ? submissionId.trim() : '';
       const trackingId = targetSubmissionId || (regId || '').trim() || undefined;
 
-      // Primary: Invoke deployed Supabase Edge Function with the actual saved website_submissions.id
+      // Primary: Invoke deployed Supabase Edge Function with the actual saved website_submissions.id UUID
       if (targetSubmissionId) {
         const edgeRes = await invokeFreeWebinarConfirmationFunction(targetSubmissionId);
         if (edgeRes.sent) {
@@ -1123,7 +1172,7 @@ app.post('/api/webinars/register-free', async (req, res) => {
         };
       }
 
-      // Fallback only when no website_submissions row ID was persisted (e.g. offline local dev)
+      // Fallback only when no website_submissions UUID was persisted (e.g. offline local dev)
       const hasLocalResend = Boolean(
         (process.env.RESEND_API_KEY || '').trim() && (process.env.RESEND_FROM_EMAIL || '').trim()
       );
@@ -1148,7 +1197,7 @@ app.post('/api/webinars/register-free', async (req, res) => {
 
       return {
         sent: false,
-        error: 'Registration saved, but website_submissions ID was unavailable for confirmation email.',
+        error: 'Registration saved, but website_submissions UUID was unavailable for confirmation email.',
       };
     };
 
@@ -1156,9 +1205,11 @@ app.post('/api/webinars/register-free', async (req, res) => {
     const existing = await checkExistingRegistration(email, webinarId);
     if (existing.exists) {
       const existingRec = existing.record as any;
-      const existingSubmissionId = existingRec?.submission_id
-        ? String(existingRec.submission_id)
-        : undefined;
+      const existingSubmissionId = isValidSubmissionUuid(existingRec?.submission_id)
+        ? existingRec.submission_id.trim()
+        : isValidSubmissionUuid(existingRec?.id)
+          ? existingRec.id.trim()
+          : undefined;
       const existingId =
         existingSubmissionId || (existingRec?.id ? String(existingRec.id) : undefined);
       const existingRef = existingRec?.payment_reference || 'CBM-REGISTERED';
@@ -1188,7 +1239,7 @@ app.post('/api/webinars/register-free', async (req, res) => {
       if (!emailSent) {
         const retryResult = await dispatchFreeConfirmation(
           existingEmailDetails,
-          existingSubmissionId || existingId,
+          existingSubmissionId,
           existingId
         );
         emailSent = retryResult.sent;
@@ -1461,11 +1512,11 @@ app.post('/api/webinars/retry-confirmation-email', async (req, res) => {
     };
 
     const actualSubmissionId =
-      (reg?.submission_id ? String(reg.submission_id) : '') ||
-      (reg?.id ? String(reg.id) : '') ||
-      cleanRegId;
+      (isValidSubmissionUuid(reg?.submission_id) ? reg.submission_id.trim() : '') ||
+      (isValidSubmissionUuid(reg?.id) ? reg.id.trim() : '') ||
+      (isValidSubmissionUuid(cleanRegId) ? cleanRegId : '');
 
-    // Primary: Invoke deployed send-free-webinar-confirmation Supabase Edge Function with website_submissions.id
+    // Primary: Invoke deployed send-free-webinar-confirmation Supabase Edge Function with website_submissions.id UUID
     if (actualSubmissionId) {
       const edgeResult = await invokeFreeWebinarConfirmationFunction(actualSubmissionId);
       if (edgeResult.sent) {

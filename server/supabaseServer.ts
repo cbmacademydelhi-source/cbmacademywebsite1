@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import type { WebinarAttendeeRole, WebinarExperienceLevel } from '../src/types.ts';
@@ -477,35 +478,92 @@ export async function saveWebinarRegistration(
 
     // 2. Guaranteed Persistence: Save to existing website_submissions table
     try {
-      const subQuery = supabase
-        .from('website_submissions')
-        .insert([
-          {
-            form_type: 'webinar_registration',
-            name: finalRecord.full_name,
-            email: finalRecord.email,
-            phone: finalRecord.whatsapp_number,
-            course: finalRecord.webinar_title || finalRecord.webinar_id,
-            message: finalRecord.message || finalRecord.learning_goal || `Registered for ${finalRecord.webinar_title || finalRecord.webinar_id}`,
-            form_data: {
-              ...finalRecord,
-              reference: refCode,
-            },
-          },
-        ])
-        .select();
+      const isFreeRegistration = record.registration_type === 'free';
+      const hasServiceRole = Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim());
+      const freeSubmissionUuid = isFreeRegistration ? crypto.randomUUID() : undefined;
 
-      const { data: subData, error: subError } = await withTimeout(subQuery, 1500);
-      if (!subError && subData && subData.length > 0) {
-        savedToSupabase = true;
-        const insertedRowId = (subData[0] as any)?.id;
-        if (insertedRowId !== undefined && insertedRowId !== null) {
-          savedSubmissionId = String(insertedRowId);
-          finalRecord.submission_id = savedSubmissionId;
+      const subPayload: Record<string, any> = {
+        ...(freeSubmissionUuid ? { id: freeSubmissionUuid } : {}),
+        form_type: 'webinar_registration',
+        name: finalRecord.full_name,
+        email: finalRecord.email,
+        phone: finalRecord.whatsapp_number,
+        course: finalRecord.webinar_title || finalRecord.webinar_id,
+        message:
+          finalRecord.message ||
+          finalRecord.learning_goal ||
+          `Registered for ${finalRecord.webinar_title || finalRecord.webinar_id}`,
+        form_data: {
+          ...finalRecord,
+          ...(freeSubmissionUuid
+            ? { id: freeSubmissionUuid, submission_id: freeSubmissionUuid }
+            : {}),
+          reference: refCode,
+        },
+      };
+
+      if (isFreeRegistration && !hasServiceRole) {
+        // Anon/publishable key has INSERT permission on website_submissions but RLS blocks SELECT/RETURNING (42501).
+        // Passing an explicit UUID id without .select() guarantees the row is inserted with that exact website_submissions.id.
+        const { error: subError } = await withTimeout(
+          supabase.from('website_submissions').insert([subPayload]),
+          4000
+        );
+        if (!subError && freeSubmissionUuid) {
+          savedToSupabase = true;
+          savedSubmissionId = freeSubmissionUuid;
+          finalRecord.submission_id = freeSubmissionUuid;
+        } else if (subError) {
+          console.error('[Supabase] website_submissions free insert failed:', {
+            code: subError.code,
+            message: subError.message,
+            details: subError.details,
+            hint: subError.hint,
+          });
+        }
+      } else {
+        const subQuery = supabase
+          .from('website_submissions')
+          .insert([subPayload])
+          .select('id');
+
+        const { data: subData, error: subError } = await withTimeout(subQuery, 4000);
+        if (!subError && subData && subData.length > 0) {
+          savedToSupabase = true;
+          const insertedRowId = (subData[0] as any)?.id;
+          if (insertedRowId !== undefined && insertedRowId !== null) {
+            savedSubmissionId = String(insertedRowId);
+            finalRecord.submission_id = savedSubmissionId;
+          }
+        } else if (isFreeRegistration && subError?.code === '42501' && freeSubmissionUuid) {
+          // RLS blocked RETURNING id — retry insert without .select() using the generated UUID
+          const { error: retryErr } = await withTimeout(
+            supabase.from('website_submissions').insert([subPayload]),
+            4000
+          );
+          if (!retryErr) {
+            savedToSupabase = true;
+            savedSubmissionId = freeSubmissionUuid;
+            finalRecord.submission_id = freeSubmissionUuid;
+          } else {
+            console.error('[Supabase] website_submissions free insert retry failed:', {
+              code: retryErr.code,
+              message: retryErr.message,
+              details: retryErr.details,
+              hint: retryErr.hint,
+            });
+          }
+        } else if (subError) {
+          console.error('[Supabase] website_submissions insert failed:', {
+            code: subError.code,
+            message: subError.message,
+            details: subError.details,
+            hint: subError.hint,
+          });
         }
       }
     } catch (subErr: any) {
-      console.warn('[Supabase] website_submissions insert notice:', subErr?.message);
+      console.error('[Supabase] website_submissions insert exception:', subErr?.message || subErr);
     }
 
     // 3. Backup to contact_submissions table
