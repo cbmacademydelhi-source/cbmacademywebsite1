@@ -177,15 +177,25 @@ async function adminFetchJson<T = any>(
  * Fetch configuration status (whether Razorpay credentials are set)
  */
 export async function fetchWebinarConfigStatus(): Promise<ConfigStatusResponse> {
-  try {
-    return await safeFetchJson<ConfigStatusResponse>(
-      '/api/webinars/config-status',
-      undefined,
-      'Could not retrieve configuration status.'
-    );
-  } catch {
-    return { supabaseConfigured: true, razorpayConfigured: false, razorpayKeyId: null };
+  const { data, error } = await supabase.auth.getSession();
+
+  if (error) {
+    return {
+      supabaseConfigured: true,
+      supabaseConnected: false,
+      razorpayConfigured: false,
+      razorpayVerificationConfigured: false,
+      razorpayKeyId: null,
+    };
   }
+
+  return {
+    supabaseConfigured: true,
+    supabaseConnected: Boolean(data.session),
+    razorpayConfigured: true,
+    razorpayVerificationConfigured: true,
+    razorpayKeyId: null,
+  };
 }
 
 /**

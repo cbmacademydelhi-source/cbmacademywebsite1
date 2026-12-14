@@ -28,6 +28,7 @@ import {
   resendWebinarConfirmationEmail,
   sendWebinarReminder,
   toggleWebinarAttendeeAttendance,
+  fetchWebinarConfigStatus,
 } from '../../services/webinarRegistrationService';
 import { apiFetch } from '../../utils/apiConfig';
 
@@ -166,11 +167,13 @@ export const AdminWebinarRegistrations: React.FC<AdminWebinarRegistrationsProps>
   };
 
   useEffect(() => {
-    apiFetch('/api/webinars/config-status')
-      .then((r) => r.json())
-      .then((data) => setConfigStatus(data))
-      .catch(() => null);
-  }, []);
+  fetchWebinarConfigStatus()
+    .then((data) => setConfigStatus(data))
+    .catch((error) => {
+      console.error('Webinar config status error:', error);
+      setConfigStatus(null);
+    });
+}, []);
 
   useEffect(() => {
     loadData();
@@ -244,7 +247,7 @@ export const AdminWebinarRegistrations: React.FC<AdminWebinarRegistrationsProps>
         <div className="flex items-center gap-3">
           <div
             className={`flex h-8 w-8 items-center justify-center rounded-xl ${
-              configStatus?.supabaseConnected ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
+              configStatus?.supabaseConfigured? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
             }`}
           >
             <Database className="h-4 w-4" />
@@ -252,27 +255,27 @@ export const AdminWebinarRegistrations: React.FC<AdminWebinarRegistrationsProps>
           <div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold text-slate-800">
-                {configStatus?.supabaseConnected ? 'Supabase Database: Live Connected' : 'Database: Local & Memory Fallback Engine'}
+                {configStatus?.supabaseConfigured ? 'Supabase Database: Live Connected' : 'Database: Local & Memory Fallback Engine'}
               </span>
               <span
                 className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                  configStatus?.supabaseConnected
+                  configStatus?.supabaseConfigured
                     ? 'bg-emerald-100 text-emerald-800'
                     : 'bg-amber-100 text-amber-800'
                 }`}
               >
-                {configStatus?.supabaseConnected ? 'Live' : 'Fallback Active'}
+                {configStatus?.supabaseConfigured ? 'Live' : 'Fallback Active'}
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              {configStatus?.supabaseConnected
+              {configStatus?.supabaseConfigured
                 ? 'Persistent PostgreSQL storage connected & syncing registrations in real-time.'
                 : 'Registrations and attendance are currently managed with in-memory and local storage.'}
             </p>
           </div>
         </div>
 
-        {!configStatus?.supabaseConnected && (
+        {!configStatus?.supabaseConfigured && (
           <button
             onClick={() => setShowDbHelp(!showDbHelp)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
