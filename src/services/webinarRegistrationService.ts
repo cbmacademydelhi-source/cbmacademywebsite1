@@ -192,15 +192,23 @@ export async function fetchWebinarConfigStatus(): Promise<ConfigStatusResponse> 
  * Register for a Free Webinar
  */
 export async function submitFreeRegistration(data: FreeRegistrationParams) {
-  return await safeFetchJson(
-    '/api/webinars/register-free',
+  const { data: result, error } = await supabase.functions.invoke(
+    'register-free-webinar',
     {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    },
-    'Registration could not be completed.'
+      body: data,
+    }
   );
+
+  if (error) {
+    console.error('[Free Webinar Registration Error]', error);
+    throw new Error('Registration could not be completed. Please try again.');
+  }
+
+  if (!result?.success) {
+    throw new Error(result?.message || 'Registration could not be completed.');
+  }
+
+  return result;
 }
 
 export interface PaidOrderResponse {
